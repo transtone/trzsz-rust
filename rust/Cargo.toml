@@ -1,0 +1,26 @@
+[package]
+name = "trzsz"
+version = "1.2.0"
+edition = "2024"
+license = "MIT"
+description = "trzsz — a Rust port of trzsz-go (trz / tsz file transfer over terminals)"
+repository = "https://github.com/trzsz/trzsz-go"
+
+[lib]
+name = "trzsz"
+path = "src/lib.rs"
+
+[[bin]]
+name = "trz"
+path = "src/bin/trz.rs"
+
+[[bin]]
+name = "tsz"
+path = "src/bin/tsz.rs"
+
+[[bin]]
+name = "trzsz"
+path = "src/bin/trzsz.rs"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
