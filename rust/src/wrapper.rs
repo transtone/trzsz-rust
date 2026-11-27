@@ -226,6 +226,8 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
     let mut stdout = std::io::stdout();
     let mut buf = vec![0u8; 16 * 1024];
     let mut tail: Vec<u8> = Vec::new();
+    // Go `options.EnableOSC52`: pull OSC52 sequences out of the output.
+    let mut osc52 = args.osc52.then(crate::osc52::Osc52Detector::new);
     // Set while a transfer is running: the pty output is protocol traffic then.
     let active: Arc<Mutex<Option<crossbeam_channel::Sender<Vec<u8>>>>> = Arc::new(Mutex::new(None));
     let mut worker: Option<std::thread::JoinHandle<Result<String, TrzszError>>> = None;
@@ -236,6 +238,9 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
             Ok(n) => n,
         };
         let chunk = &buf[..n];
+        if let Some(detector) = osc52.as_mut() {
+            detector.detect(chunk);
+        }
 
         if let Some(sender) = active.lock().expect("active lock").clone() {
             if sender.send(chunk.to_vec()).is_err() {

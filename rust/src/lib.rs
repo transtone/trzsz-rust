@@ -3,7 +3,9 @@
 pub mod app;
 pub mod cli;
 pub mod config;
+pub mod drag;
 pub mod fork;
+pub mod osc52;
 pub mod progress;
 pub mod proto;
 pub mod pty;
