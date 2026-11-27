@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use super::archive::{RecvTarget, SendSource};
 use super::buffer::TrzszBuffer;
 use super::encoding::{decode_string, encode_bytes};
 use super::error::TrzszError;
@@ -788,56 +789,87 @@ impl Transfer {
     pub fn recv_file_name(
         &mut self,
         path: &Path,
-    ) -> Result<(Option<std::fs::File>, String), TrzszError> {
+    ) -> Result<(Option<RecvTarget>, String), TrzszError> {
         let file_name = self.recv_string("NAME", false, self.get_new_timeout())?;
-        if self.config.directory {
-            return Err(TrzszError::simple("Directories are not supported yet"));
-        }
-        let (file, local_name) = self.create_file(path, &file_name, true, None)?;
+        let (file, local_name) = if self.config.directory {
+            let src_file = SourceFile::unmarshal(&file_name)?;
+            let (target, name) = self.create_target(path, &src_file, true)?;
+            (target, name)
+        } else {
+            let (file, local_name) = self.create_file(path, &file_name, true, None)?;
+            (file.map(RecvTarget::File), local_name)
+        };
         self.send_string("SUCC", &local_name)?;
         Ok((file, local_name))
     }
 
-    /// Port of Go `sendFiles` (single regular file, no archive).
+    /// Shared tail of `recvFile*Name`: build the sink for an incoming entry.
+    pub(crate) fn create_target(
+        &mut self,
+        path: &Path,
+        src_file: &SourceFile,
+        truncate: bool,
+    ) -> Result<(Option<RecvTarget>, String), TrzszError> {
+        match self.create_dir_or_file(path, src_file, truncate)? {
+            Created::File(file) => Ok((Some(RecvTarget::File(file)), src_file.get_file_name())),
+            Created::Dir => Ok((None, src_file.get_file_name())),
+            Created::Archive { full_path, name } => {
+                let _ = full_path;
+                Ok((
+                    Some(RecvTarget::Archive {
+                        dest_path: path.to_path_buf(),
+                        buf: Vec::new(),
+                        file: None,
+                        left: 0,
+                    }),
+                    name,
+                ))
+            }
+        }
+    }
+
+    /// Port of Go `sendFiles`.
     pub fn send_files(
         &mut self,
         source_files: &mut [SourceFile],
     ) -> Result<Vec<String>, TrzszError> {
-        self.send_file_num(source_files.len() as i64)?;
+        let files = crate::proto::archive::archive_source_files(
+            source_files,
+            self.config.overwrite,
+            self.config.protocol,
+        );
+        self.send_file_num(files.len() as i64)?;
         let mut remote_names: Vec<String> = Vec::new();
-        for src_file in source_files.iter_mut() {
-            let (file, remote_name, size) = if self.config.protocol >= PROTOCOL_VERSION3 {
+        for src_file in &files {
+            let (mut source, remote_name, size) = if self.config.protocol >= PROTOCOL_VERSION3 {
                 self.send_file_name_v3(src_file)?
             } else {
-                let remote_name = self.send_file_name(src_file)?;
+                let remote_name = self.send_file_name(&mut src_file.clone())?;
                 let file = std::fs::File::open(&src_file.abs_path).map_err(|e| {
                     TrzszError::simple(format!("Open [{}] error: {e}", src_file.abs_path.display()))
                 })?;
-                (Some(file), remote_name, src_file.size)
+                (SendSource::File(file), remote_name, src_file.size)
             };
             if !remote_names.contains(&remote_name) {
                 remote_names.push(remote_name);
             }
-            let Some(mut file) = file else {
-                return Err(TrzszError::simple("Directories are not supported yet"));
-            };
             self.send_file_size(size)?;
             let digest = if self.config.protocol >= PROTOCOL_VERSION2 {
-                self.send_file_data_v2(&mut file, size)?
+                self.send_file_data_v2(&mut source, size)?
             } else {
-                self.send_file_data_legacy(&mut file, size)?
+                self.send_file_data_legacy(&mut source, size)?
             };
             self.send_file_md5(&digest)?;
         }
         Ok(remote_names)
     }
 
-    /// Port of Go `recvFiles` (single regular file, no archive).
+    /// Port of Go `recvFiles`.
     pub fn recv_files(&mut self, path: &Path) -> Result<Vec<String>, TrzszError> {
         let num = self.recv_file_num()?;
         let mut local_names: Vec<String> = Vec::new();
         for _ in 0..num {
-            let (file, local_name) = if self.config.protocol >= PROTOCOL_VERSION3 {
+            let (target, local_name) = if self.config.protocol >= PROTOCOL_VERSION3 {
                 self.recv_file_name_v3(path)?
             } else {
                 self.recv_file_name(path)?
@@ -845,14 +877,14 @@ impl Transfer {
             if !local_names.contains(&local_name) {
                 local_names.push(local_name.clone());
             }
-            let Some(mut file) = file else {
+            let Some(mut target) = target else {
                 continue;
             };
             let size = self.recv_file_size()?;
             let digest = if self.config.protocol >= PROTOCOL_VERSION2 {
-                self.recv_file_data_v2(&mut file, size)?
+                self.recv_file_data_v2(&mut target, size)?
             } else {
-                self.recv_file_data_legacy(&mut file, size)?
+                self.recv_file_data_legacy(&mut target, size)?
             };
             self.recv_file_md5(&digest)?;
         }
@@ -913,9 +945,95 @@ impl Transfer {
         let file = self.do_create_file(&path.join(&local_name), truncate, perm)?;
         Ok((Some(file), local_name))
     }
+    /// Port of Go `doCreateDirectory`.
+    pub fn do_create_directory(
+        &mut self,
+        path: &Path,
+        perm: Option<u32>,
+    ) -> Result<(), TrzszError> {
+        if path.exists() {
+            if !path.is_dir() {
+                return Err(TrzszError::simple(format!(
+                    "Not a directory: {}",
+                    path.display()
+                )));
+            }
+            return Ok(());
+        }
+        create_dir_all_dir(path, perm)
+            .map_err(|e| TrzszError::simple(format!("Create directory failed: {e}")))?;
+        self.created_files.push(path.to_path_buf());
+        Ok(())
+    }
+
+    /// Port of Go `createDirOrFile`.
+    pub fn create_dir_or_file(
+        &mut self,
+        dest_path: &Path,
+        src_file: &SourceFile,
+        truncate: bool,
+    ) -> Result<Created, TrzszError> {
+        let first = src_file.rel_path.first().cloned().unwrap_or_default();
+        let local_name = if self.config.overwrite {
+            first
+        } else if let Some(name) = self.file_name_map.get(&src_file.path_id) {
+            name.clone()
+        } else {
+            let name = super::source_file::get_new_name(dest_path, &first)?;
+            self.file_name_map.insert(src_file.path_id, name.clone());
+            name
+        };
+
+        let full_path = if src_file.rel_path.len() > 1 {
+            let mut dir = dest_path.join(&local_name);
+            for part in &src_file.rel_path[1..src_file.rel_path.len() - 1] {
+                dir.push(part);
+            }
+            self.do_create_directory(&dir, src_file.perm)?;
+            dir.join(src_file.get_file_name())
+        } else {
+            dest_path.join(&local_name)
+        };
+
+        if src_file.archive {
+            self.do_create_directory(&full_path, src_file.perm)?;
+            return Ok(Created::Archive {
+                full_path,
+                name: local_name,
+            });
+        }
+        if src_file.is_dir {
+            self.do_create_directory(&full_path, src_file.perm)?;
+            return Ok(Created::Dir);
+        }
+        let file = self.do_create_file(&full_path, truncate, src_file.perm)?;
+        Ok(Created::File(file))
+    }
 }
 
-/// Extra knobs of Go `sendConfig` that are CLI specific.
+/// Result of `create_dir_or_file`.
+/// Result of `create_dir_or_file`.
+pub enum Created {
+    File(std::fs::File),
+    Dir,
+    Archive { full_path: PathBuf, name: String },
+}
+
+#[cfg(unix)]
+fn create_dir_all_dir(path: &Path, perm: Option<u32>) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    if let Some(perm) = perm {
+        builder.mode(perm | 0o700);
+    }
+    builder.create(path)
+}
+
+#[cfg(not(unix))]
+fn create_dir_all_dir(path: &Path, _perm: Option<u32>) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)
+}
 #[derive(Debug, Clone, Default)]
 pub struct SendConfigOptions {
     pub quiet: bool,
@@ -987,7 +1105,7 @@ impl Transfer {
     // Placeholders implemented by `pipeline.rs`.
     pub(crate) fn send_file_data_legacy(
         &mut self,
-        _file: &mut std::fs::File,
+        _source: &mut SendSource,
         _size: i64,
     ) -> Result<Vec<u8>, TrzszError> {
         Err(TrzszError::simple("protocol < 2 is not supported"))
@@ -995,7 +1113,7 @@ impl Transfer {
 
     pub(crate) fn recv_file_data_legacy(
         &mut self,
-        _file: &mut std::fs::File,
+        _target: &mut RecvTarget,
         _size: i64,
     ) -> Result<Vec<u8>, TrzszError> {
         Err(TrzszError::simple("protocol < 2 is not supported"))

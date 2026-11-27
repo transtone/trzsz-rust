@@ -24,6 +24,12 @@ pub struct SourceFile {
     pub perm: Option<u32>,
     #[serde(skip)]
     pub abs_path: PathBuf,
+    /// Go `Header`: the encoded header emitted in front of each archived file.
+    #[serde(skip)]
+    pub header: String,
+    /// Go `SubFiles`: the files that make up an archived directory.
+    #[serde(skip)]
+    pub sub_files: Vec<SourceFile>,
 }
 
 impl SourceFile {
@@ -32,12 +38,11 @@ impl SourceFile {
         self.rel_path.last().cloned().unwrap_or_default()
     }
 
-    /// Port of Go `marshalSourceFile`.
-    ///
-    /// Go also sets `Archive = len(SubFiles) > 0`; archives arrive with P2, so
-    /// the field is serialized as-is for now.
+    /// Port of Go `marshalSourceFile`: `archive` is derived from `sub_files`.
     pub fn marshal(&self) -> Result<String, TrzszError> {
-        serde_json::to_string(self).map_err(|e| TrzszError::simple(e.to_string()))
+        let mut file = self.clone();
+        file.archive = !file.sub_files.is_empty();
+        serde_json::to_string(&file).map_err(|e| TrzszError::simple(e.to_string()))
     }
 
     /// Port of Go `unmarshalSourceFile`.

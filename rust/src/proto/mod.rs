@@ -4,6 +4,7 @@
 //! (message text, byte layouts, timeouts) must not diverge from it.
 
 pub mod append;
+pub mod archive;
 pub mod buffer;
 pub mod encoding;
 pub mod error;
@@ -14,6 +15,7 @@ pub mod transfer;
 pub mod version;
 
 pub use append::{PrefixHash, PrefixHashAck};
+pub use archive::{ArchiveReader, RecvTarget, SendSource, archive_source_files};
 pub use buffer::{TimeoutHandle, TrzszBuffer};
 pub use encoding::{decode_string, encode_bytes, encode_string, write_all};
 pub use error::TrzszError;

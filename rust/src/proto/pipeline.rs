@@ -1,12 +1,13 @@
 //! Port of `trzsz/pipeline.go` and the V3 file name exchange of `trzsz/append.go`.
 
-use std::io::Write;
+use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
 
 use base64::Engine;
 use md5::{Digest, Md5};
 
+use super::archive::{ArchiveReader, RecvTarget, SendSource};
 use super::error::TrzszError;
 use super::escape::{escape_data, unescape_data};
 use super::source_file::TargetFile;
@@ -156,11 +157,12 @@ impl Transfer {
     /// Port of Go `sendFileDataV2`.
     pub fn send_file_data_v2(
         &mut self,
-        file: &mut std::fs::File,
+        source: &mut SendSource,
         size: i64,
     ) -> Result<Vec<u8>, TrzszError> {
         let mut data = Vec::with_capacity(size.max(0) as usize);
-        std::io::Read::read_to_end(file, &mut data)
+        source
+            .read_to_end(&mut data)
             .map_err(|e| TrzszError::simple(format!("Read file error: {e}")))?;
         if data.len() as i64 != size {
             return Err(TrzszError::simple(format!(
@@ -208,7 +210,7 @@ impl Transfer {
     /// Port of Go `recvFileDataV2`.
     pub fn recv_file_data_v2(
         &mut self,
-        file: &mut std::fs::File,
+        target: &mut RecvTarget,
         size: i64,
     ) -> Result<Vec<u8>, TrzszError> {
         let compress = self.recv_compress_flag(size)?;
@@ -250,7 +252,7 @@ impl Transfer {
                 )));
             }
             hasher.update(&decoded);
-            write_all(file, &decoded)?;
+            target.write_chunk(self, &decoded)?;
             self.send_plain_ack(size)?;
             return Ok(hasher.finalize().to_vec());
         }
@@ -281,7 +283,7 @@ impl Transfer {
                 };
                 if !raw.is_empty() {
                     hasher.update(&raw);
-                    write_all(file, &raw)?;
+                    target.write_chunk(self, &raw)?;
                     step += raw.len() as i64;
                 }
             }
@@ -345,35 +347,57 @@ impl Transfer {
         }
     }
 
-    /// Port of Go `sendFileNameV3` (prefix hash resume is not implemented yet).
+    /// Port of Go `sendFileNameV3`.
     pub fn send_file_name_v3(
         &mut self,
         src_file: &super::source_file::SourceFile,
-    ) -> Result<(Option<std::fs::File>, String, i64), TrzszError> {
+    ) -> Result<(SendSource, String, i64), TrzszError> {
         let source = src_file.marshal()?;
         self.send_string("NAME", &source)?;
         let target = self.recv_string("SUCC", false, self.get_new_timeout())?;
         let tgt_file = TargetFile::unmarshal(&target)?;
+
+        if !src_file.sub_files.is_empty() {
+            // A directory travels as an archive: no prefix hash (it is not
+            // seekable), the whole stream is sent.
+            let reader = ArchiveReader::new(src_file)?;
+            let size = reader.size();
+            return Ok((SendSource::Archive(reader), tgt_file.name, size));
+        }
         if src_file.is_dir {
-            return Ok((None, tgt_file.name, 0));
+            return Err(TrzszError::simple(format!(
+                "Archive is not a directory: {}",
+                src_file.get_file_name()
+            )));
         }
         let mut file = std::fs::File::open(&src_file.abs_path).map_err(|e| {
             TrzszError::simple(format!("Open [{}] error: {e}", src_file.abs_path.display()))
         })?;
         let remaining = self.send_prefix_hash(&mut file, src_file.size, tgt_file.size)?;
-        Ok((Some(file), tgt_file.name, remaining))
+        Ok((SendSource::File(file), tgt_file.name, remaining))
     }
 
     /// Port of Go `recvFileNameV3`.
     pub fn recv_file_name_v3(
         &mut self,
         path: &Path,
-    ) -> Result<(Option<std::fs::File>, String), TrzszError> {
+    ) -> Result<(Option<RecvTarget>, String), TrzszError> {
         let json_name = self.recv_string("NAME", false, self.get_new_timeout())?;
         let src_file = super::source_file::SourceFile::unmarshal(&json_name)?;
-        if src_file.is_dir || src_file.archive {
-            return Err(TrzszError::simple("Directories are not supported yet"));
+
+        if src_file.archive {
+            // Directories: create the top level directory and stream the
+            // headers + payloads through an archive sink. Its current size is
+            // zero, so no prefix hash is exchanged.
+            let (target, local_name) = self.create_target(path, &src_file, false)?;
+            let tgt_file = TargetFile {
+                name: local_name.clone(),
+                size: 0,
+            };
+            self.send_string("SUCC", &tgt_file.marshal()?)?;
+            return Ok((target, local_name));
         }
+
         let local_name = if self.config.overwrite {
             src_file.get_file_name()
         } else {
@@ -393,7 +417,7 @@ impl Transfer {
         match file {
             Some(mut file) => {
                 self.recv_prefix_hash(&mut file, src_file.size, size)?;
-                Ok((Some(file), local_name))
+                Ok((Some(RecvTarget::File(file)), local_name))
             }
             None => Ok((None, local_name)),
         }
@@ -403,9 +427,4 @@ impl Transfer {
 struct RecvChunk {
     data: Vec<u8>,
     encoded_len: String,
-}
-
-fn write_all(file: &mut std::fs::File, data: &[u8]) -> Result<(), TrzszError> {
-    file.write_all(data)
-        .map_err(|e| TrzszError::simple(format!("Write file error: {e}")))
 }

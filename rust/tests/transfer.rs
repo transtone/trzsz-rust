@@ -446,3 +446,103 @@ fn resume_when_file_is_already_complete() {
     let _ = std::fs::remove_dir_all(&src_dir);
     let _ = std::fs::remove_dir_all(&dst_dir);
 }
+
+/// Build a small tree: `dir/a.txt`, `dir/sub/b.bin`, `dir/empty/`.
+fn make_tree(root: &Path, tag: &str) -> PathBuf {
+    let dir = root.join(tag);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::create_dir_all(dir.join("empty")).unwrap();
+    std::fs::write(dir.join("a.txt"), b"hello from a\n").unwrap();
+    let expected: Vec<u8> = (0u8..=255).cycle().take(70_000).collect();
+    std::fs::write(dir.join("sub/b.bin"), &expected).unwrap();
+    dir
+}
+
+fn assert_tree(root: &Path, tag: &str) {
+    let dir = root.join(tag);
+    assert_eq!(
+        std::fs::read(dir.join("a.txt")).unwrap(),
+        b"hello from a\n",
+        "a.txt mismatch"
+    );
+    let expected: Vec<u8> = (0u8..=255).cycle().take(70_000).collect();
+    assert_eq!(
+        std::fs::read(dir.join("sub/b.bin")).unwrap(),
+        expected,
+        "sub/b.bin mismatch"
+    );
+    assert!(dir.join("empty").is_dir(), "empty directory lost");
+}
+
+/// Directory upload: the client archives the tree, the server unpacks it.
+#[test]
+fn directory_client_to_server() {
+    set_affected_by_windows(false);
+
+    let src_root = temp_dir("dir-up-src");
+    let dst_root = temp_dir("dir-up-dst");
+    let tree = make_tree(&src_root, "tree");
+    let mut files = check_paths_readable(&[tree.to_string_lossy().into_owned()], true).unwrap();
+    assert_eq!(files[0].rel_path, vec!["tree".to_string()]);
+
+    let (mut server, mut client) = connected_pair();
+    let client_thread = thread::spawn(move || {
+        client
+            .send_action(true, Some(&TrzszVersion::parse("1.2.0").unwrap()), false)
+            .unwrap();
+        client.recv_config().unwrap();
+        let names = client.send_files(&mut files).unwrap();
+        client.client_exit(&format_saved_files(&names, "")).unwrap();
+        names
+    });
+
+    let act = server.recv_action().unwrap();
+    server.send_config(&act, &options(false)).unwrap();
+    let names = server.recv_files(&dst_root).unwrap();
+    server.recv_exit().unwrap();
+    let remote_names = client_thread.join().unwrap();
+
+    assert_eq!(remote_names, vec!["tree".to_string()]);
+    assert_eq!(names, vec!["tree".to_string()]);
+    assert_tree(&dst_root, "tree");
+
+    let _ = std::fs::remove_dir_all(&src_root);
+    let _ = std::fs::remove_dir_all(&dst_root);
+}
+
+/// Directory download: the server archives the tree, the client unpacks it.
+#[test]
+fn directory_server_to_client() {
+    set_affected_by_windows(false);
+
+    let src_root = temp_dir("dir-down-src");
+    let dst_root = temp_dir("dir-down-dst");
+    let tree = make_tree(&src_root, "tree");
+    let mut files = check_paths_readable(&[tree.to_string_lossy().into_owned()], true).unwrap();
+
+    let (mut server, mut client) = connected_pair();
+    let client_thread = thread::spawn({
+        let dst_root = dst_root.clone();
+        move || {
+            client
+                .send_action(true, Some(&TrzszVersion::parse("1.2.0").unwrap()), false)
+                .unwrap();
+            client.recv_config().unwrap();
+            let names = client.recv_files(&dst_root).unwrap();
+            client.client_exit(&format_saved_files(&names, "")).unwrap();
+            names
+        }
+    });
+
+    let act = server.recv_action().unwrap();
+    server.send_config(&act, &options(false)).unwrap();
+    server.send_files(&mut files).unwrap();
+    server.recv_exit().unwrap();
+    let names = client_thread.join().unwrap();
+
+    assert_eq!(names, vec!["tree".to_string()]);
+    assert_tree(&dst_root, "tree");
+
+    let _ = std::fs::remove_dir_all(&src_root);
+    let _ = std::fs::remove_dir_all(&dst_root);
+}
