@@ -145,11 +145,14 @@ impl Transfer {
     fn send_chunk(&mut self, data: &[u8]) -> Result<(), TrzszError> {
         let (len, buf) = self.encode_chunk(data);
         self.write_all(&buf)?;
-        let (ack_len, _step) = self.recv_current_ack()?;
+        let (ack_len, step) = self.recv_current_ack()?;
         if ack_len != len as i64 {
             return Err(TrzszError::simple(format!(
                 "SendData length check [{ack_len}] <> [{len}]"
             )));
+        }
+        if let Some(progress) = self.progress.as_mut() {
+            progress.on_step(step);
         }
         Ok(())
     }
@@ -253,6 +256,9 @@ impl Transfer {
             }
             hasher.update(&decoded);
             target.write_chunk(self, &decoded)?;
+            if let Some(progress) = self.progress.as_mut() {
+                progress.on_step(size);
+            }
             self.send_plain_ack(size)?;
             return Ok(hasher.finalize().to_vec());
         }
@@ -285,6 +291,9 @@ impl Transfer {
                     hasher.update(&raw);
                     target.write_chunk(self, &raw)?;
                     step += raw.len() as i64;
+                    if let Some(progress) = self.progress.as_mut() {
+                        progress.on_step(step);
+                    }
                 }
             }
             self.send_chunk_ack_with_step(&chunk.encoded_len, step)?;
@@ -362,6 +371,9 @@ impl Transfer {
             // seekable), the whole stream is sent.
             let reader = ArchiveReader::new(src_file)?;
             let size = reader.size();
+            if let Some(progress) = self.progress.as_mut() {
+                progress.on_name(&src_file.get_file_name());
+            }
             return Ok((SendSource::Archive(reader), tgt_file.name, size));
         }
         if src_file.is_dir {
@@ -374,6 +386,9 @@ impl Transfer {
             TrzszError::simple(format!("Open [{}] error: {e}", src_file.abs_path.display()))
         })?;
         let remaining = self.send_prefix_hash(&mut file, src_file.size, tgt_file.size)?;
+        if let Some(progress) = self.progress.as_mut() {
+            progress.on_name(&src_file.get_file_name());
+        }
         Ok((SendSource::File(file), tgt_file.name, remaining))
     }
 
@@ -414,6 +429,9 @@ impl Transfer {
             size,
         };
         self.send_string("SUCC", &tgt_file.marshal()?)?;
+        if let Some(progress) = self.progress.as_mut() {
+            progress.on_name(&src_file.get_file_name());
+        }
         match file {
             Some(mut file) => {
                 self.recv_prefix_hash(&mut file, src_file.size, size)?;

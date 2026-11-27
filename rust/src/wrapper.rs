@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::cli::TrzszArgs;
+use crate::config::{TrzszConfig, read_trzsz_config};
+use crate::progress::TextProgressBar;
 use crate::proto::error::TrzszError;
 use crate::proto::source_file::{check_paths_readable, format_saved_files};
 use crate::proto::transfer::Transfer;
@@ -86,35 +88,45 @@ fn find_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .find(|&i| &haystack[i..i + needle.len()] == needle)
 }
 
-/// Where downloads go (Go asks through zenity/promptui).
-fn download_dir() -> PathBuf {
-    std::env::var_os("TRZSZ_WRAPPER_DOWNLOAD_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."))
+/// Where downloads go: the test hook, then `~/.trzsz.conf`, then the cwd (Go
+/// asks through zenity/promptui).
+fn download_dir(config: &TrzszConfig) -> PathBuf {
+    if let Some(dir) = std::env::var_os("TRZSZ_WRAPPER_DOWNLOAD_DIR") {
+        return PathBuf::from(dir);
+    }
+    if let Some(dir) = &config.default_download_path {
+        return PathBuf::from(crate::proto::source_file::resolve_home_dir(dir));
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// What to upload (Go asks through zenity/promptui).
-fn upload_paths() -> Vec<String> {
-    std::env::var("TRZSZ_WRAPPER_UPLOAD_FILES")
-        .map(|value| {
-            value
-                .split(';')
-                .filter(|item| !item.is_empty())
-                .map(|item| item.to_string())
-                .collect()
-        })
-        .unwrap_or_default()
+/// What to upload: the test hook, then `~/.trzsz.conf`'s `DefaultUploadPath`.
+fn upload_paths(config: &TrzszConfig) -> Vec<String> {
+    if let Ok(value) = std::env::var("TRZSZ_WRAPPER_UPLOAD_FILES") {
+        return value
+            .split(';')
+            .filter(|item| !item.is_empty())
+            .map(|item| item.to_string())
+            .collect();
+    }
+    match &config.default_upload_path {
+        Some(path) => vec![crate::proto::source_file::resolve_home_dir(path)],
+        None => Vec::new(),
+    }
 }
 
 /// One client-side transfer (Go `TrzszFilter.downloadFiles` / `uploadFiles`).
-pub fn run_client(transfer: &mut Transfer, trigger: &Trigger) -> Result<String, TrzszError> {
+pub fn run_client(
+    transfer: &mut Transfer,
+    trigger: &Trigger,
+    config: &TrzszConfig,
+) -> Result<String, TrzszError> {
     // Uploads need the file list before the handshake, because a cancelled
     // dialog is advertised as `confirm=false` (Go `uploadFiles`).
     let upload = if trigger.mode == 'S' {
         None
     } else {
-        let paths = upload_paths();
+        let paths = upload_paths(config);
         if paths.is_empty() {
             transfer.send_action(false, Some(&trigger.version), trigger.win_server)?;
             return Err(TrzszError::simple("No files specified to upload"));
@@ -123,10 +135,24 @@ pub fn run_client(transfer: &mut Transfer, trigger: &Trigger) -> Result<String, 
     };
 
     transfer.send_action(true, Some(&trigger.version), trigger.win_server)?;
-    let config = transfer.recv_config()?;
+    let transfer_config = transfer.recv_config()?;
+
+    // Go `createProgressBar(config.Quiet, config.TmuxPaneColumns)`.
+    if !transfer_config.quiet {
+        let columns = crossterm::terminal::size()
+            .map(|(cols, _)| i32::from(cols))
+            .unwrap_or(80);
+        transfer.set_progress(Box::new(TextProgressBar::new(
+            Box::new(std::io::stdout()),
+            columns,
+            transfer_config.tmux_pane_columns,
+            "",
+            config.progress_color_pair.as_deref().unwrap_or(""),
+        )));
+    }
 
     if trigger.mode == 'S' {
-        let path = download_dir();
+        let path = download_dir(config);
         let names = transfer.recv_files(&path)?;
         let message = format_saved_files(&names, &path.to_string_lossy());
         transfer.client_exit(&message)?;
@@ -135,8 +161,8 @@ pub fn run_client(transfer: &mut Transfer, trigger: &Trigger) -> Result<String, 
 
     let directory = trigger.mode == 'D';
     let mut paths = upload.unwrap_or_default();
-    if paths.is_empty() && !config.client_files.is_empty() {
-        paths = config.client_files.clone();
+    if paths.is_empty() && !transfer_config.client_files.is_empty() {
+        paths = transfer_config.client_files.clone();
     }
     let mut files = check_paths_readable(&paths, directory)?;
     let names = transfer.send_files(&mut files)?;
@@ -150,6 +176,13 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
     if args.relay {
         eprintln!("trzsz: relay mode is not implemented yet");
         return 1;
+    }
+
+    // Go `filter.readTrzszConfig()`: `~/.trzsz.conf` supplies default paths and
+    // the progress colours; explicit settings win over the file.
+    let (config, warnings) = read_trzsz_config();
+    for warning in &warnings {
+        eprintln!("Warning: {warning}");
     }
 
     // Console queries only make sense when we own a terminal; in tests and
@@ -234,8 +267,9 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
 
             let mut transfer = Transfer::new(Box::new(SharedWriter(Arc::clone(&writer))));
             *active.lock().expect("active lock") = Some(transfer.buffer_sender());
+            let client_config = config.clone();
             worker = Some(std::thread::spawn(move || {
-                run_client(&mut transfer, &trigger)
+                run_client(&mut transfer, &trigger, &client_config)
             }));
             continue;
         }

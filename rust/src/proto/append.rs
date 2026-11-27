@@ -139,6 +139,9 @@ impl Transfer {
 
         file.seek(SeekFrom::Start(match_step as u64))
             .map_err(|e| TrzszError::simple(e.to_string()))?;
+        if let Some(progress) = self.progress.as_mut() {
+            progress.set_pre_size(match_step);
+        }
         Ok(src_size - match_step)
     }
 
@@ -193,6 +196,9 @@ impl Transfer {
             .map_err(|e| TrzszError::simple(e.to_string()))?;
         file.set_len(match_step as u64)
             .map_err(|e| TrzszError::simple(e.to_string()))?;
+        if let Some(progress) = self.progress.as_mut() {
+            progress.set_pre_size(match_step);
+        }
         Ok(())
     }
 }

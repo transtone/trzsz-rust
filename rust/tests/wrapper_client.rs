@@ -13,6 +13,7 @@ use crossbeam_channel::Sender;
 
 use trzsz::TrzszBuffer;
 use trzsz::TrzszVersion;
+use trzsz::config::TrzszConfig;
 use trzsz::proto::source_file::{check_paths_readable, format_saved_files};
 use trzsz::proto::transfer::{SendConfigOptions, Transfer, set_affected_by_windows};
 use trzsz::wrapper::{Trigger, run_client};
@@ -108,7 +109,8 @@ fn wrapper_client_downloads() {
 
     // The wrapper picks the download directory from this env var.
     unsafe { std::env::set_var("TRZSZ_WRAPPER_DOWNLOAD_DIR", &dst_dir) };
-    let message = run_client(&mut client, &trigger('S')).expect("client download");
+    let message =
+        run_client(&mut client, &trigger('S'), &TrzszConfig::default()).expect("client download");
     unsafe { std::env::remove_var("TRZSZ_WRAPPER_DOWNLOAD_DIR") };
 
     server_thread.join().unwrap();
@@ -143,7 +145,8 @@ fn wrapper_client_uploads() {
     });
 
     unsafe { std::env::set_var("TRZSZ_WRAPPER_UPLOAD_FILES", &src_path) };
-    let message = run_client(&mut client, &trigger('R')).expect("client upload");
+    let message =
+        run_client(&mut client, &trigger('R'), &TrzszConfig::default()).expect("client upload");
     unsafe { std::env::remove_var("TRZSZ_WRAPPER_UPLOAD_FILES") };
 
     let names = server_thread.join().unwrap();
@@ -168,7 +171,7 @@ fn wrapper_client_without_files_is_rejected() {
     });
 
     unsafe { std::env::remove_var("TRZSZ_WRAPPER_UPLOAD_FILES") };
-    let result = run_client(&mut client, &trigger('R'));
+    let result = run_client(&mut client, &trigger('R'), &TrzszConfig::default());
     server_thread.join().unwrap();
     assert!(result.is_err(), "upload without files must fail");
     let _ = Path::new(".");

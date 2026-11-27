@@ -2,7 +2,9 @@
 
 pub mod app;
 pub mod cli;
+pub mod config;
 pub mod fork;
+pub mod progress;
 pub mod proto;
 pub mod pty;
 pub mod version;

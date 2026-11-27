@@ -228,6 +228,7 @@ pub struct Transfer {
     pub(crate) tunnel_connected: bool,
     pub(crate) tunnel_rx: Option<crossbeam_channel::Receiver<std::net::TcpStream>>,
     pub(crate) tunnel_stream: Option<std::net::TcpStream>,
+    pub(crate) progress: Option<Box<dyn Progress>>,
     #[allow(dead_code)] // read by the P2 resume path (Go `sendPrefixHash`)
     pub(crate) file_name_map: HashMap<usize, String>,
     pub(crate) created_files: Vec<PathBuf>,
@@ -250,6 +251,7 @@ impl Transfer {
             tunnel_connected: false,
             tunnel_rx: None,
             tunnel_stream: None,
+            progress: None,
             file_name_map: HashMap::new(),
             created_files: Vec::new(),
         }
@@ -397,6 +399,19 @@ impl Transfer {
 
     pub fn tunnel_connected(&self) -> bool {
         self.tunnel_connected
+    }
+
+    /// Install the progress renderer (Go passes a `progressCallback` around).
+    pub fn set_progress(&mut self, progress: Box<dyn Progress>) {
+        self.progress = Some(progress);
+    }
+
+    pub fn clear_progress(&mut self) {
+        self.progress = None;
+    }
+
+    pub fn progress_mut(&mut self) -> Option<&mut Box<dyn Progress>> {
+        self.progress.as_mut()
     }
 
     /// Port of Go `serverExit`.
@@ -892,33 +907,51 @@ impl Transfer {
     /// Port of Go `sendFileNum`.
     pub fn send_file_num(&mut self, num: i64) -> Result<(), TrzszError> {
         self.send_integer("NUM", num)?;
-        self.check_integer(num, self.get_new_timeout())
+        self.check_integer(num, self.get_new_timeout())?;
+        if let Some(progress) = self.progress.as_mut() {
+            progress.on_num(num);
+        }
+        Ok(())
     }
 
     /// Port of Go `recvFileNum`.
     pub fn recv_file_num(&mut self) -> Result<i64, TrzszError> {
         let num = self.recv_integer("NUM", false, self.get_new_timeout())?;
         self.send_integer("SUCC", num)?;
+        if let Some(progress) = self.progress.as_mut() {
+            progress.on_num(num);
+        }
         Ok(num)
     }
 
     /// Port of Go `sendFileSize`.
     pub fn send_file_size(&mut self, size: i64) -> Result<(), TrzszError> {
         self.send_integer("SIZE", size)?;
-        self.check_integer(size, self.get_new_timeout())
+        self.check_integer(size, self.get_new_timeout())?;
+        if let Some(progress) = self.progress.as_mut() {
+            progress.on_size(size);
+        }
+        Ok(())
     }
 
     /// Port of Go `recvFileSize`.
     pub fn recv_file_size(&mut self) -> Result<i64, TrzszError> {
         let size = self.recv_integer("SIZE", false, self.get_new_timeout())?;
         self.send_integer("SUCC", size)?;
+        if let Some(progress) = self.progress.as_mut() {
+            progress.on_size(size);
+        }
         Ok(size)
     }
 
     /// Port of Go `sendFileMD5`.
     pub fn send_file_md5(&mut self, digest: &[u8]) -> Result<(), TrzszError> {
         self.send_binary("MD5", digest)?;
-        self.check_binary(digest, self.get_new_timeout())
+        self.check_binary(digest, self.get_new_timeout())?;
+        if let Some(progress) = self.progress.as_mut() {
+            progress.on_done();
+        }
+        Ok(())
     }
 
     /// Port of Go `recvFileMD5`.
@@ -927,7 +960,11 @@ impl Transfer {
         if digest != expect_digest.as_slice() {
             return Err(TrzszError::simple("Check MD5 failed"));
         }
-        self.send_binary("SUCC", digest)
+        self.send_binary("SUCC", digest)?;
+        if let Some(progress) = self.progress.as_mut() {
+            progress.on_done();
+        }
+        Ok(())
     }
 
     /// Port of Go `sendFileName` (protocol < 3).
@@ -938,7 +975,12 @@ impl Transfer {
             src_file.get_file_name()
         };
         self.send_string("NAME", &name)?;
-        self.recv_string("SUCC", false, self.get_new_timeout())
+        let remote = self.recv_string("SUCC", false, self.get_new_timeout())?;
+        let display = src_file.get_file_name();
+        if let Some(progress) = self.progress.as_mut() {
+            progress.on_name(&display);
+        }
+        Ok(remote)
     }
 
     /// Port of Go `recvFileName` (protocol < 3).
@@ -956,6 +998,9 @@ impl Transfer {
             (file.map(RecvTarget::File), local_name)
         };
         self.send_string("SUCC", &local_name)?;
+        if let Some(progress) = self.progress.as_mut() {
+            progress.on_name(&local_name);
+        }
         Ok((file, local_name))
     }
 
@@ -1270,12 +1315,15 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Port of Go `progressCallback` (minimal, no rendering).
-pub trait Progress {
+pub trait Progress: Send {
     fn on_num(&mut self, _num: i64) {}
     fn on_name(&mut self, _name: &str) {}
     fn on_size(&mut self, _size: i64) {}
     fn on_step(&mut self, _step: i64) {}
     fn on_done(&mut self) {}
+    fn set_pre_size(&mut self, _size: i64) {}
+    fn set_pause(&mut self, _pausing: bool) {}
+    fn set_terminal_columns(&mut self, _columns: i32) {}
 }
 
 impl Transfer {

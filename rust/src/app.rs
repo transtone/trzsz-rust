@@ -4,9 +4,10 @@
 //! P1b covers the plain single-file transfer path: no tmux, no tunnel, no
 //! fork-to-background, no progress bar, no directory/archive support.
 
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 
 use crate::cli::{BaseArgs, Compress, TrzArgs, TszArgs};
+use crate::progress::TextProgressBar;
 use crate::proto::TrzszError;
 use crate::proto::escape::get_escape_chars;
 use crate::proto::source_file::{
@@ -14,6 +15,27 @@ use crate::proto::source_file::{
 };
 use crate::proto::transfer::{SendConfigOptions, Transfer};
 use crate::version::VERSION;
+
+/// Go's `createProgressBar`: no bar when quiet.
+fn install_progress(transfer: &mut Transfer, quiet: bool) {
+    if quiet {
+        return;
+    }
+    let columns = if std::io::stdout().is_terminal() {
+        crossterm::terminal::size()
+            .map(|(cols, _)| i32::from(cols))
+            .unwrap_or(80)
+    } else {
+        80
+    };
+    transfer.set_progress(Box::new(TextProgressBar::new(
+        Box::new(std::io::stdout()),
+        columns,
+        0,
+        "",
+        "",
+    )));
+}
 
 /// Port of Go `baseArgs` → `sendConfig` knobs.
 fn send_config_options(
@@ -132,6 +154,7 @@ pub fn trz_main(mut args: TrzArgs) -> i32 {
     if let Some((listener, port)) = tunnel {
         transfer.accept_on_tunnel(listener, &format!("{id:013}"), port);
     }
+    install_progress(&mut transfer, args.base.quiet);
 
     let escape_chars = if args.base.binary {
         get_escape_chars(args.base.escape)
@@ -233,6 +256,7 @@ pub fn tsz_main(mut args: TszArgs) -> i32 {
     if let Some((listener, port)) = tunnel {
         transfer.accept_on_tunnel(listener, &format!("{id:013}"), port);
     }
+    install_progress(&mut transfer, args.base.quiet);
 
     if let Err(err) = send_files(&mut transfer, &mut args, files) {
         transfer.server_error(&err);
