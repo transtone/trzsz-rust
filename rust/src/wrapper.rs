@@ -173,11 +173,6 @@ pub fn run_client(
 
 /// Port of Go `TrzszMain` for the wrapper (`trzsz.go` + `filter.go`).
 pub fn trzsz_main(args: TrzszArgs) -> i32 {
-    if args.relay {
-        eprintln!("trzsz: relay mode is not implemented yet");
-        return 1;
-    }
-
     // Go `filter.readTrzszConfig()`: `~/.trzsz.conf` supplies default paths and
     // the progress colours; explicit settings win over the file.
     let (config, warnings) = read_trzsz_config();
@@ -217,6 +212,28 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
         }
         return 1;
     };
+
+    // Relay mode (`-r`): no client behaviour, just forward and rewrite the
+    // handshake (Go `NewTrzszRelay`).
+    if args.relay {
+        let pty_writer = Box::new(SharedWriter(Arc::clone(&writer)));
+        crate::relay::run_relay(
+            Box::new(std::io::stdin()),
+            Box::new(std::io::stdout()),
+            pty_writer,
+            Box::new(reader),
+            crate::relay::TmuxMode::NoTmux,
+            0,
+        );
+        if has_terminal {
+            spawn_resize_poller(pty.master_handle());
+        }
+        let code = pty.wait();
+        if raw {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+        return code;
+    }
 
     spawn_stdin_pump(Arc::clone(&writer));
     if has_terminal {

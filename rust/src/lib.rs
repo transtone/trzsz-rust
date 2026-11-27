@@ -9,6 +9,7 @@ pub mod osc52;
 pub mod progress;
 pub mod proto;
 pub mod pty;
+pub mod relay;
 pub mod version;
 pub mod wrapper;
 
