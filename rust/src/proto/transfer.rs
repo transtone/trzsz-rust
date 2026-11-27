@@ -1,7 +1,7 @@
 //! Port of `trzsz/transfer.go` (protocol handshake, line protocol, file transfer).
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
@@ -225,6 +225,9 @@ pub struct Transfer {
     pub(crate) config: TransferConfig,
     pub(crate) windows_protocol: bool,
     pub(crate) term_reseted: bool,
+    pub(crate) tunnel_connected: bool,
+    pub(crate) tunnel_rx: Option<crossbeam_channel::Receiver<std::net::TcpStream>>,
+    pub(crate) tunnel_stream: Option<std::net::TcpStream>,
     #[allow(dead_code)] // read by the P2 resume path (Go `sendPrefixHash`)
     pub(crate) file_name_map: HashMap<usize, String>,
     pub(crate) created_files: Vec<PathBuf>,
@@ -244,6 +247,9 @@ impl Transfer {
             config: TransferConfig::default(),
             windows_protocol: false,
             term_reseted: false,
+            tunnel_connected: false,
+            tunnel_rx: None,
+            tunnel_stream: None,
             file_name_map: HashMap::new(),
             created_files: Vec::new(),
         }
@@ -266,6 +272,131 @@ impl Transfer {
     /// Feed this transfer's input from another thread.
     pub fn buffer_sender(&self) -> crossbeam_channel::Sender<Vec<u8>> {
         self.buffer.sender()
+    }
+
+    /// Port of Go `getHelloConstant`.
+    fn hello_constants(unique_id: &str, port: u16) -> (String, String) {
+        let uid = if unique_id.len() > 2 {
+            &unique_id[..unique_id.len() - 2]
+        } else {
+            unique_id
+        };
+        (
+            format!("::TRZSZ::CLIENT::HELLO::{uid}:{port}"),
+            format!("::TRZSZ::SERVER::HELLO::{uid}:{port}"),
+        )
+    }
+
+    /// Port of Go `listenForTunnel`.
+    pub fn listen_for_tunnel() -> Option<(std::net::TcpListener, u16)> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+        let port = listener.local_addr().ok()?.port();
+        Some((listener, port))
+    }
+
+    /// Port of Go `acceptOnTunnel`: accept a peer in the background and hand the
+    /// stream back to `recv_action` through a channel.
+    pub fn accept_on_tunnel(
+        &mut self,
+        listener: std::net::TcpListener,
+        unique_id: &str,
+        port: u16,
+    ) {
+        let (client_hello, server_hello) = Self::hello_constants(unique_id, port);
+        let (tx, rx) = crossbeam_channel::bounded::<std::net::TcpStream>(1);
+        self.tunnel_rx = Some(rx);
+        let sender = self.buffer.sender();
+
+        std::thread::spawn(move || {
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(_) => return,
+            };
+            let mut buf = [0u8; 100];
+            let n = match stream.read(&mut buf) {
+                Ok(n) => n,
+                Err(_) => return,
+            };
+            if String::from_utf8_lossy(&buf[..n]) != client_hello {
+                return;
+            }
+            if stream.write_all(server_hello.as_bytes()).is_err() {
+                return;
+            }
+            // Protocol lines already travel over the tunnel while `recv_action`
+            // is still reading (the peer sends `ACT` through it), so pump the
+            // input right away.
+            if let Ok(reader) = stream.try_clone() {
+                spawn_tunnel_reader(reader, sender);
+            }
+            let _ = tx.send(stream);
+            // The listener is dropped here, like Go closing it after the swap.
+        });
+    }
+
+    /// Port of Go `connectToTunnel`, bounded by Go's one second budget.
+    pub fn connect_to_tunnel<F>(&mut self, connector: F, unique_id: &str, port: u16)
+    where
+        F: FnOnce(u16) -> Option<std::net::TcpStream> + Send + 'static,
+    {
+        let (client_hello, server_hello) = Self::hello_constants(unique_id, port);
+        let (tx, rx) = crossbeam_channel::bounded::<Option<std::net::TcpStream>>(1);
+
+        std::thread::spawn(move || {
+            let Some(mut stream) = connector(port) else {
+                let _ = tx.send(None);
+                return;
+            };
+            let mut connected = false;
+            if stream.write_all(client_hello.as_bytes()).is_ok() {
+                let mut buf = [0u8; 100];
+                if let Ok(n) = stream.read(&mut buf)
+                    && String::from_utf8_lossy(&buf[..n]) == server_hello
+                {
+                    connected = true;
+                }
+            }
+            if connected && tx.send(Some(stream)).is_err() {
+                // Nobody listened in time; drop the stream.
+            }
+        });
+
+        if let Ok(Some(stream)) = rx.recv_timeout(Duration::from_secs(1)) {
+            self.tunnel_connected = true;
+            if self.attach_tunnel(stream).is_err() {
+                self.tunnel_connected = false;
+            }
+        }
+    }
+
+    /// Swap the transfer onto a tunnel stream and pump its input.
+    fn attach_tunnel(&mut self, stream: std::net::TcpStream) -> Result<(), TrzszError> {
+        let reader = stream
+            .try_clone()
+            .map_err(|e| TrzszError::simple(e.to_string()))?;
+        self.tunnel_stream = Some(
+            stream
+                .try_clone()
+                .map_err(|e| TrzszError::simple(e.to_string()))?,
+        );
+        self.writer = Box::new(stream);
+        spawn_tunnel_reader(reader, self.buffer.sender());
+        Ok(())
+    }
+
+    /// Port of Go `cleanup`: the tunnel is closed one second later, so final
+    /// packets are not dropped.
+    pub fn cleanup(&mut self) {
+        if let Some(stream) = self.tunnel_stream.take() {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(1));
+                drop(stream);
+            });
+        }
+    }
+
+    pub fn tunnel_connected(&self) -> bool {
+        self.tunnel_connected
     }
 
     /// Port of Go `serverExit`.
@@ -622,6 +753,14 @@ impl Transfer {
             action.newline = newline.clone();
             action.support_binary = false;
         }
+        if self.tunnel_connected {
+            action.tunnel_connected = true;
+            action.support_fork = true;
+            // The tunnel is binary safe, so it does not need the Windows
+            // newline dance.
+            action.newline = default_newline();
+            action.support_binary = true;
+        }
 
         let act_str =
             serde_json::to_string(&action).map_err(|e| TrzszError::simple(e.to_string()))?;
@@ -629,7 +768,11 @@ impl Transfer {
             self.windows_protocol = true;
             self.config.newline = newline;
         }
-        self.send_string("ACT", &act_str)
+        self.send_string("ACT", &act_str)?;
+        if self.tunnel_connected {
+            self.config.newline = default_newline();
+        }
+        Ok(())
     }
 
     /// Port of Go `recvAction`.
@@ -638,9 +781,18 @@ impl Transfer {
         let action: TransferAction = serde_json::from_str(&act_str)
             .map_err(|e| TrzszError::simple(format!("Invalid action: {e}")))?;
         if action.tunnel_connected {
-            return Err(TrzszError::simple("Tunnel is not supported yet"));
+            self.tunnel_connected = true;
+            let stream = self
+                .tunnel_rx
+                .take()
+                .and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok())
+                .ok_or_else(|| TrzszError::simple("The tunnel connection is nil"))?;
+            self.attach_tunnel(stream)?;
         }
         self.config.newline = action.newline.clone();
+        if self.tunnel_connected {
+            self.config.newline = default_newline();
+        }
         Ok(action)
     }
 
@@ -656,7 +808,10 @@ impl Transfer {
             cfg.insert("quiet".into(), true.into());
         }
         if action.tunnel_connected {
-            return Err(TrzszError::simple("Tunnel is not supported yet"));
+            cfg.insert("binary".into(), true.into());
+            if options.fork {
+                return Err(TrzszError::simple("Fork is not supported yet"));
+            }
         } else if options.binary {
             cfg.insert("binary".into(), true.into());
             let escape_chars: Vec<[String; 2]> = options
@@ -1040,11 +1195,32 @@ pub struct SendConfigOptions {
     pub binary: bool,
     pub directory: bool,
     pub overwrite: bool,
+    pub fork: bool,
     pub bufsize: i64,
     pub timeout: i64,
     pub compress: i32,
     pub escape_chars: Vec<[u8; 2]>,
     pub client_files: Vec<String>,
+}
+
+/// Pump a tunnel stream into a transfer's input buffer.
+fn spawn_tunnel_reader(
+    mut reader: std::net::TcpStream,
+    sender: crossbeam_channel::Sender<Vec<u8>>,
+) {
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    if sender.send(buf[..n].to_vec()).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn now_millis() -> i64 {

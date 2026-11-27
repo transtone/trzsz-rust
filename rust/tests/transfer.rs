@@ -546,3 +546,52 @@ fn directory_server_to_client() {
     let _ = std::fs::remove_dir_all(&src_root);
     let _ = std::fs::remove_dir_all(&dst_root);
 }
+
+/// Tunnel mode: after the hello handshake the protocol moves onto a TCP stream.
+#[test]
+fn tunnel_transfer_over_tcp() {
+    set_affected_by_windows(false);
+
+    let src_dir = temp_dir("tunnel-src");
+    let dst_dir = temp_dir("tunnel-dst");
+    let payload: Vec<u8> = (0u8..=255).cycle().take(300_000).collect();
+    let src_path = write_source(&src_dir, "tunnel.bin", &payload);
+    let mut files = check_paths_readable(std::slice::from_ref(&src_path), false).unwrap();
+
+    let (mut server, mut client) = connected_pair();
+    let unique_id = "1680000000000";
+    let (listener, port) = Transfer::listen_for_tunnel().expect("bind a loopback listener");
+    server.accept_on_tunnel(listener, unique_id, port);
+    client.connect_to_tunnel(
+        |port| std::net::TcpStream::connect(("127.0.0.1", port)).ok(),
+        unique_id,
+        port,
+    );
+    assert!(client.tunnel_connected(), "client tunnel handshake failed");
+
+    let client_thread = thread::spawn(move || {
+        client
+            .send_action(true, Some(&TrzszVersion::parse("1.2.0").unwrap()), false)
+            .unwrap();
+        let cfg = client.recv_config().unwrap();
+        assert!(cfg.binary, "tunnel forces binary mode");
+        let names = client.send_files(&mut files).unwrap();
+        client.client_exit(&format_saved_files(&names, "")).unwrap();
+        names
+    });
+
+    let act = server.recv_action().expect("ACT travels over the tunnel");
+    assert!(act.tunnel_connected);
+    assert!(server.tunnel_connected());
+    server.send_config(&act, &options(false)).unwrap();
+    let names = server.recv_files(&dst_dir).unwrap();
+    server.recv_exit().unwrap();
+    let remote_names = client_thread.join().unwrap();
+
+    assert_eq!(remote_names, vec!["tunnel.bin".to_string()]);
+    assert_eq!(names, vec!["tunnel.bin".to_string()]);
+    assert_eq!(std::fs::read(dst_dir.join("tunnel.bin")).unwrap(), payload);
+
+    let _ = std::fs::remove_dir_all(&src_dir);
+    let _ = std::fs::remove_dir_all(&dst_dir);
+}

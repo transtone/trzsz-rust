@@ -27,6 +27,7 @@ fn send_config_options(
         binary,
         directory: base.directory,
         overwrite: base.overwrite,
+        fork: base.fork,
         bufsize: base.bufsize.0,
         timeout: i64::from(base.timeout),
         compress: match base.compress {
@@ -41,8 +42,8 @@ fn send_config_options(
 
 /// Print the `::TRZSZ:TRANSFER:...` trigger line and flush it (Go writes it to
 /// stdout in both `TrzMain` and `TszMain`).
-fn print_trigger(mode: &str, unique_id: i128) {
-    print!("\x1b[s::TRZSZ:TRANSFER:{mode}:{VERSION}:{unique_id:013}:0\r\n");
+fn print_trigger(mode: &str, unique_id: i128, port: u16) {
+    print!("\x1b[s::TRZSZ:TRANSFER:{mode}:{VERSION}:{unique_id:013}:{port}\r\n");
     let _ = std::io::stdout().flush();
 }
 
@@ -107,10 +108,19 @@ pub fn trz_main(mut args: TrzArgs) -> i32 {
     } else {
         "R"
     };
-    print_trigger(mode, unique_id(cfg!(windows)));
+    let id = unique_id(cfg!(windows));
+    let tunnel = Transfer::listen_for_tunnel();
+    print_trigger(
+        mode,
+        id,
+        tunnel.as_ref().map(|(_, port)| *port).unwrap_or(0),
+    );
 
     let mut transfer = Transfer::new(Box::new(std::io::stdout()));
     spawn_input_pump(&transfer);
+    if let Some((listener, port)) = tunnel {
+        transfer.accept_on_tunnel(listener, &format!("{id:013}"), port);
+    }
 
     let escape_chars = if args.base.binary {
         get_escape_chars(args.base.escape)
@@ -192,10 +202,15 @@ pub fn tsz_main(mut args: TszArgs) -> i32 {
         args.base.binary = false;
     }
 
-    print_trigger("S", unique_id(cfg!(windows)));
+    let id = unique_id(cfg!(windows));
+    let tunnel = Transfer::listen_for_tunnel();
+    print_trigger("S", id, tunnel.as_ref().map(|(_, port)| *port).unwrap_or(0));
 
     let mut transfer = Transfer::new(Box::new(std::io::stdout()));
     spawn_input_pump(&transfer);
+    if let Some((listener, port)) = tunnel {
+        transfer.accept_on_tunnel(listener, &format!("{id:013}"), port);
+    }
 
     if let Err(err) = send_files(&mut transfer, &mut args, files) {
         transfer.server_error(&err);
