@@ -123,6 +123,73 @@ pub struct TransferConfig {
     pub client_files: Vec<String>,
 }
 
+/// Patch used to apply a `CFG` payload onto an existing config, the way Go's
+/// `json.Unmarshal` only touches the fields present in the JSON (so a missing
+/// `newline` keeps the current one, e.g. `"!\n"` on Windows).
+#[derive(Debug, Default, Deserialize)]
+struct TransferConfigPatch {
+    #[serde(default)]
+    quiet: Option<bool>,
+    #[serde(default)]
+    binary: Option<bool>,
+    #[serde(default)]
+    directory: Option<bool>,
+    #[serde(default)]
+    overwrite: Option<bool>,
+    #[serde(default)]
+    timeout: Option<i64>,
+    #[serde(default)]
+    newline: Option<String>,
+    #[serde(default)]
+    protocol: Option<i32>,
+    #[serde(default, rename = "bufsize")]
+    max_buf_size: Option<i64>,
+    #[serde(default, rename = "escape_chars")]
+    escape_table: Option<EscapeTable>,
+    #[serde(default, rename = "tmux_pane_width")]
+    tmux_pane_columns: Option<i32>,
+    #[serde(default, rename = "tmux_output_junk")]
+    tmux_output_junk: Option<bool>,
+    #[serde(default)]
+    compress: Option<i32>,
+    #[serde(default)]
+    fork: Option<bool>,
+    #[serde(default, rename = "client_files")]
+    client_files: Option<Vec<String>>,
+}
+
+impl TransferConfig {
+    /// Port of Go's `json.Unmarshal(cfgStr, &t.transferConfig)`.
+    fn apply_json(&mut self, json: &str) -> Result<(), TrzszError> {
+        let patch: TransferConfigPatch = serde_json::from_str(json)
+            .map_err(|e| TrzszError::simple(format!("Invalid config: {e}")))?;
+        macro_rules! apply {
+            ($($field:ident),* $(,)?) => {
+                $(if let Some(value) = patch.$field { self.$field = value; })*
+            };
+        }
+        apply!(
+            quiet,
+            binary,
+            directory,
+            overwrite,
+            timeout,
+            newline,
+            protocol,
+            max_buf_size,
+            tmux_pane_columns,
+            tmux_output_junk,
+            compress,
+            fork,
+            client_files,
+        );
+        if let Some(escape_table) = patch.escape_table {
+            self.escape_table = Some(escape_table);
+        }
+        Ok(())
+    }
+}
+
 impl Default for TransferConfig {
     fn default() -> Self {
         Self {
@@ -627,16 +694,14 @@ impl Transfer {
             );
         }
         let cfg_str = serde_json::to_string(&cfg).map_err(|e| TrzszError::simple(e.to_string()))?;
-        self.config = serde_json::from_str(&cfg_str)
-            .map_err(|e| TrzszError::simple(format!("Invalid config: {e}")))?;
+        self.config.apply_json(&cfg_str)?;
         self.send_string("CFG", &cfg_str)
     }
 
     /// Port of Go `recvConfig`.
     pub fn recv_config(&mut self) -> Result<TransferConfig, TrzszError> {
         let cfg_str = self.recv_string("CFG", true, self.get_new_timeout())?;
-        self.config = serde_json::from_str(&cfg_str)
-            .map_err(|e| TrzszError::simple(format!("Invalid config: {e}")))?;
+        self.config.apply_json(&cfg_str)?;
         if self.config.fork {
             return Err(TrzszError::simple("Fork is not supported yet"));
         }
