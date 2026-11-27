@@ -595,3 +595,45 @@ fn tunnel_transfer_over_tcp() {
     let _ = std::fs::remove_dir_all(&src_dir);
     let _ = std::fs::remove_dir_all(&dst_dir);
 }
+
+/// `-f` is only announced to the peer inside a tunnel (Go `sendConfig`).
+#[test]
+fn fork_flag_is_sent_over_the_tunnel() {
+    set_affected_by_windows(false);
+
+    let (mut server, mut client) = connected_pair();
+    let unique_id = "1680000000001";
+    let (listener, port) = Transfer::listen_for_tunnel().expect("bind a loopback listener");
+    server.accept_on_tunnel(listener, unique_id, port);
+    client.connect_to_tunnel(
+        |port| std::net::TcpStream::connect(("127.0.0.1", port)).ok(),
+        unique_id,
+        port,
+    );
+    assert!(client.tunnel_connected());
+
+    let client_thread = thread::spawn(move || {
+        client
+            .send_action(true, Some(&TrzszVersion::parse("1.2.0").unwrap()), false)
+            .unwrap();
+        client.recv_config().unwrap();
+        client.client_exit("done").unwrap();
+    });
+
+    let act = server.recv_action().unwrap();
+    let mut opts = options(false);
+    opts.fork = true;
+    server.send_config(&act, &opts).unwrap();
+    let cfg = server.config().clone();
+    assert!(cfg.fork, "fork must be announced over the tunnel");
+    assert!(cfg.quiet, "fork implies quiet");
+
+    // The server side is the one that forks to the background.
+    assert_eq!(server.recv_exit().unwrap(), "done");
+    client_thread.join().unwrap();
+    assert!(
+        !std::env::var("TRZSZ-FORK-BACKGROUND")
+            .map(|v| v == "TRUE")
+            .unwrap_or(false)
+    );
+}

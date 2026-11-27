@@ -83,6 +83,17 @@ fn spawn_input_pump(transfer: &Transfer) {
 pub fn trz_main(mut args: TrzArgs) -> i32 {
     args.base.normalize();
 
+    if args.base.fork {
+        match crate::fork::fork_to_background() {
+            Ok(true) => return 0,
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        }
+    }
+
     let path = match std::path::absolute(&args.path) {
         Ok(path) => path,
         Err(e) => {
@@ -182,6 +193,17 @@ fn recv_files(
 /// Port of Go `TszMain`.
 pub fn tsz_main(mut args: TszArgs) -> i32 {
     args.base.normalize();
+
+    if args.base.fork {
+        match crate::fork::fork_to_background() {
+            Ok(true) => return 0,
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        }
+    }
 
     let files = match check_paths_readable(&args.files, args.base.directory) {
         Ok(files) => files,

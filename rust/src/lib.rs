@@ -2,10 +2,12 @@
 
 pub mod app;
 pub mod cli;
+pub mod fork;
 pub mod proto;
 pub mod version;
 
 pub use app::{trz_main, tsz_main};
 pub use cli::{BaseArgs, BufSize, Compress, TrzArgs, TrzszArgs, TszArgs};
+pub use fork::fork_to_background;
 pub use proto::{TrzszBuffer, TrzszError, TrzszVersion};
 pub use version::{VERSION, version_line};

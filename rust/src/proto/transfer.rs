@@ -810,7 +810,8 @@ impl Transfer {
         if action.tunnel_connected {
             cfg.insert("binary".into(), true.into());
             if options.fork {
-                return Err(TrzszError::simple("Fork is not supported yet"));
+                cfg.insert("fork".into(), true.into());
+                cfg.insert("quiet".into(), true.into());
             }
         } else if options.binary {
             cfg.insert("binary".into(), true.into());
@@ -859,7 +860,7 @@ impl Transfer {
         let cfg_str = self.recv_string("CFG", true, self.get_new_timeout())?;
         self.config.apply_json(&cfg_str)?;
         if self.config.fork {
-            return Err(TrzszError::simple("Fork is not supported yet"));
+            crate::fork::switch_to_background("Switch to transfer in background.");
         }
         Ok(self.config.clone())
     }
