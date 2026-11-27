@@ -321,3 +321,128 @@ fn format_saved_files_matches_go() {
     );
     assert_eq!(format_saved_files(&[], ""), "Saved 0 file/directory");
 }
+
+/// A writer that counts the bytes it hands to the peer, to prove that a
+/// resumed transfer does not resend the whole file.
+struct CountingWriter {
+    inner: ChanWriter,
+    counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.counter
+            .fetch_add(buf.len(), std::sync::atomic::Ordering::SeqCst);
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Resuming: the destination already holds a partially transferred file.
+#[test]
+fn resume_from_partial_file() {
+    set_affected_by_windows(false);
+
+    // 25 MiB source so that more than one 10 MiB prefix-hash step is needed.
+    let payload: Vec<u8> = (0u8..=255).cycle().take(25 * 1024 * 1024).collect();
+    let src_dir = temp_dir("resume-src");
+    let dst_dir = temp_dir("resume-dst");
+    let src_path = write_source(&src_dir, "resume.bin", &payload);
+    let mut files = check_paths_readable(std::slice::from_ref(&src_path), false).unwrap();
+
+    // The receiver keeps the first 10 MiB (a full hash step) and has garbage after.
+    let mut partial = payload[..10 * 1024 * 1024].to_vec();
+    partial.extend(std::iter::repeat_n(0xAAu8, 2 * 1024 * 1024));
+    std::fs::write(dst_dir.join("resume.bin"), &partial).unwrap();
+
+    let server_buffer = TrzszBuffer::new();
+    let client_buffer = TrzszBuffer::new();
+    let to_server = server_buffer.sender();
+    let to_client = client_buffer.sender();
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = CountingWriter {
+        inner: ChanWriter(to_server),
+        counter: std::sync::Arc::clone(&counter),
+    };
+    let mut server = Transfer::new_with_buffer(server_buffer, Box::new(ChanWriter(to_client)));
+    let mut client = Transfer::new_with_buffer(client_buffer, Box::new(counting));
+
+    let client_thread = thread::spawn(move || {
+        client
+            .send_action(true, Some(&TrzszVersion::parse("1.2.0").unwrap()), false)
+            .unwrap();
+        client.recv_config().unwrap();
+        let names = client.send_files(&mut files).unwrap();
+        client.client_exit(&format_saved_files(&names, "")).unwrap();
+        names
+    });
+
+    let act = server.recv_action().unwrap();
+    let mut opts = options(false);
+    opts.overwrite = true; // keep the existing name, so the prefix hash kicks in
+    server.send_config(&act, &opts).unwrap();
+    let names = server.recv_files(&dst_dir).unwrap();
+    server.recv_exit().unwrap();
+    let remote_names = client_thread.join().unwrap();
+
+    assert_eq!(remote_names, vec!["resume.bin".to_string()]);
+    assert_eq!(names, vec!["resume.bin".to_string()]);
+    let saved = std::fs::read(dst_dir.join("resume.bin")).unwrap();
+    assert_eq!(saved, payload, "resumed file must match the source");
+
+    // Only the last 15 MiB was transferred (base64 ~= 21 MB), not the whole file
+    // (base64 of 25 MiB would be ~35 MB).
+    let sent = counter.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        sent < 25 * 1024 * 1024,
+        "resume should skip the matched prefix, but {sent} bytes were sent"
+    );
+
+    let _ = std::fs::remove_dir_all(&src_dir);
+    let _ = std::fs::remove_dir_all(&dst_dir);
+}
+
+/// The destination is already complete: the prefix hash matches everything and
+/// no payload is sent at all.
+#[test]
+fn resume_when_file_is_already_complete() {
+    set_affected_by_windows(false);
+
+    let payload: Vec<u8> = (0u8..=255).cycle().take(64 * 1024).collect();
+    let src_dir = temp_dir("complete-src");
+    let dst_dir = temp_dir("complete-dst");
+    let src_path = write_source(&src_dir, "complete.bin", &payload);
+    let mut files = check_paths_readable(std::slice::from_ref(&src_path), false).unwrap();
+    std::fs::write(dst_dir.join("complete.bin"), &payload).unwrap();
+
+    let (mut server, mut client) = connected_pair();
+    let client_thread = thread::spawn(move || {
+        client
+            .send_action(true, Some(&TrzszVersion::parse("1.2.0").unwrap()), false)
+            .unwrap();
+        client.recv_config().unwrap();
+        let names = client.send_files(&mut files).unwrap();
+        client.client_exit(&format_saved_files(&names, "")).unwrap();
+        names
+    });
+
+    let act = server.recv_action().unwrap();
+    let mut opts = options(false);
+    opts.overwrite = true;
+    server.send_config(&act, &opts).unwrap();
+    let names = server.recv_files(&dst_dir).unwrap();
+    server.recv_exit().unwrap();
+    let remote_names = client_thread.join().unwrap();
+
+    assert_eq!(remote_names, vec!["complete.bin".to_string()]);
+    assert_eq!(names, vec!["complete.bin".to_string()]);
+    assert_eq!(
+        std::fs::read(dst_dir.join("complete.bin")).unwrap(),
+        payload
+    );
+
+    let _ = std::fs::remove_dir_all(&src_dir);
+    let _ = std::fs::remove_dir_all(&dst_dir);
+}

@@ -349,26 +349,22 @@ impl Transfer {
     pub fn send_file_name_v3(
         &mut self,
         src_file: &super::source_file::SourceFile,
-    ) -> Result<(Option<std::fs::File>, String), TrzszError> {
+    ) -> Result<(Option<std::fs::File>, String, i64), TrzszError> {
         let source = src_file.marshal()?;
         self.send_string("NAME", &source)?;
         let target = self.recv_string("SUCC", false, self.get_new_timeout())?;
         let tgt_file = TargetFile::unmarshal(&target)?;
         if src_file.is_dir {
-            return Ok((None, tgt_file.name));
+            return Ok((None, tgt_file.name, 0));
         }
-        if tgt_file.size > 0 {
-            return Err(TrzszError::simple(
-                "Resuming an unfinished transfer is not implemented yet",
-            ));
-        }
-        let file = std::fs::File::open(&src_file.abs_path).map_err(|e| {
+        let mut file = std::fs::File::open(&src_file.abs_path).map_err(|e| {
             TrzszError::simple(format!("Open [{}] error: {e}", src_file.abs_path.display()))
         })?;
-        Ok((Some(file), tgt_file.name))
+        let remaining = self.send_prefix_hash(&mut file, src_file.size, tgt_file.size)?;
+        Ok((Some(file), tgt_file.name, remaining))
     }
 
-    /// Port of Go `recvFileNameV3` (prefix hash resume is not implemented yet).
+    /// Port of Go `recvFileNameV3`.
     pub fn recv_file_name_v3(
         &mut self,
         path: &Path,
@@ -394,12 +390,13 @@ impl Transfer {
             size,
         };
         self.send_string("SUCC", &tgt_file.marshal()?)?;
-        if size > 0 {
-            return Err(TrzszError::simple(
-                "Resuming an unfinished transfer is not implemented yet",
-            ));
+        match file {
+            Some(mut file) => {
+                self.recv_prefix_hash(&mut file, src_file.size, size)?;
+                Ok((Some(file), local_name))
+            }
+            None => Ok((None, local_name)),
         }
-        Ok((file, local_name))
     }
 }
 

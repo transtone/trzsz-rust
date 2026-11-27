@@ -806,14 +806,14 @@ impl Transfer {
         self.send_file_num(source_files.len() as i64)?;
         let mut remote_names: Vec<String> = Vec::new();
         for src_file in source_files.iter_mut() {
-            let (file, remote_name) = if self.config.protocol >= PROTOCOL_VERSION3 {
+            let (file, remote_name, size) = if self.config.protocol >= PROTOCOL_VERSION3 {
                 self.send_file_name_v3(src_file)?
             } else {
                 let remote_name = self.send_file_name(src_file)?;
                 let file = std::fs::File::open(&src_file.abs_path).map_err(|e| {
                     TrzszError::simple(format!("Open [{}] error: {e}", src_file.abs_path.display()))
                 })?;
-                (Some(file), remote_name)
+                (Some(file), remote_name, src_file.size)
             };
             if !remote_names.contains(&remote_name) {
                 remote_names.push(remote_name);
@@ -821,11 +821,11 @@ impl Transfer {
             let Some(mut file) = file else {
                 return Err(TrzszError::simple("Directories are not supported yet"));
             };
-            self.send_file_size(src_file.size)?;
+            self.send_file_size(size)?;
             let digest = if self.config.protocol >= PROTOCOL_VERSION2 {
-                self.send_file_data_v2(&mut file, src_file.size)?
+                self.send_file_data_v2(&mut file, size)?
             } else {
-                self.send_file_data_legacy(&mut file, src_file.size)?
+                self.send_file_data_legacy(&mut file, size)?
             };
             self.send_file_md5(&digest)?;
         }
