@@ -1,0 +1,236 @@
+//! CLI entry points, ported from `trzsz/trz.go`, `trzsz/tsz.go` and the
+//! client side of `trzsz/filter.go` (`TrzMain` / `TszMain`).
+//!
+//! P1b covers the plain single-file transfer path: no tmux, no tunnel, no
+//! fork-to-background, no progress bar, no directory/archive support.
+
+use std::io::{Read, Write};
+
+use crate::cli::{BaseArgs, Compress, TrzArgs, TszArgs};
+use crate::proto::TrzszError;
+use crate::proto::escape::get_escape_chars;
+use crate::proto::source_file::{
+    check_duplicate_names, check_path_writable, check_paths_readable, format_saved_files,
+};
+use crate::proto::transfer::{SendConfigOptions, Transfer};
+use crate::version::VERSION;
+
+/// Port of Go `baseArgs` → `sendConfig` knobs.
+fn send_config_options(
+    base: &BaseArgs,
+    binary: bool,
+    escape_chars: Vec<[u8; 2]>,
+    client_files: Vec<String>,
+) -> SendConfigOptions {
+    SendConfigOptions {
+        quiet: base.quiet || base.fork,
+        binary,
+        directory: base.directory,
+        overwrite: base.overwrite,
+        bufsize: base.bufsize.0,
+        timeout: i64::from(base.timeout),
+        compress: match base.compress {
+            Compress::Auto => 0,
+            Compress::Yes => 1,
+            Compress::No => 2,
+        },
+        escape_chars,
+        client_files,
+    }
+}
+
+/// Print the `::TRZSZ:TRANSFER:...` trigger line and flush it (Go writes it to
+/// stdout in both `TrzMain` and `TszMain`).
+fn print_trigger(mode: &str, unique_id: i128) {
+    print!("\x1b[s::TRZSZ:TRANSFER:{mode}:{VERSION}:{unique_id:013}:0\r\n");
+    let _ = std::io::stdout().flush();
+}
+
+/// Go `(time.Now().UnixMilli() % 10e10) * 100`, plus the per-platform offsets.
+fn unique_id(windows: bool) -> i128 {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i128)
+        .unwrap_or(0);
+    let mut id = (millis % 100_000_000_000) * 100;
+    if windows {
+        id += 10;
+    }
+    id
+}
+
+/// Forward stdin into the transfer buffer, like Go `wrapTransferInput`.
+fn spawn_input_pump(transfer: &Transfer) {
+    let sender = transfer.buffer_sender();
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    if sender.send(buf[..n].to_vec()).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Port of Go `TrzMain`.
+pub fn trz_main(mut args: TrzArgs) -> i32 {
+    args.base.normalize();
+
+    let path = match std::path::absolute(&args.path) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("Get absolute path of [{}] failed: {e}\r", args.path);
+            return -1;
+        }
+    };
+    let path_str = path.to_string_lossy().into_owned();
+    if let Err(e) = check_path_writable(&path_str) {
+        eprintln!("{e}");
+        return -2;
+    }
+
+    if args.base.binary && cfg!(windows) {
+        println!("Binary upload on Windows is not supported, auto switch to base64 mode.");
+        args.base.binary = false;
+    }
+
+    let mode = if !args.files.is_empty() {
+        "F"
+    } else if args.base.directory {
+        "D"
+    } else {
+        "R"
+    };
+    print_trigger(mode, unique_id(cfg!(windows)));
+
+    let mut transfer = Transfer::new(Box::new(std::io::stdout()));
+    spawn_input_pump(&transfer);
+
+    let escape_chars = if args.base.binary {
+        get_escape_chars(args.base.escape)
+    } else {
+        Vec::new()
+    };
+    let files = args.files.clone();
+
+    if let Err(err) = recv_files(&mut transfer, &mut args, escape_chars, &files) {
+        transfer.server_error(&err);
+    }
+    0
+}
+
+fn recv_files(
+    transfer: &mut Transfer,
+    args: &mut TrzArgs,
+    escape_chars: Vec<[u8; 2]>,
+    client_files: &[String],
+) -> Result<(), TrzszError> {
+    let action = transfer.recv_action()?;
+    if !action.confirm {
+        transfer.server_exit("Cancelled");
+        return Ok(());
+    }
+    if args.base.binary && !action.support_binary {
+        args.base.binary = false;
+    }
+    if args.base.fork && !action.support_fork {
+        return Err(TrzszError::simple(
+            "The client doesn't support fork to background",
+        ));
+    }
+    if args.base.directory && !action.support_directory {
+        return Err(TrzszError::simple(
+            "The client doesn't support transfer directory",
+        ));
+    }
+
+    let options = send_config_options(
+        &args.base,
+        args.base.binary,
+        if args.base.binary {
+            escape_chars
+        } else {
+            Vec::new()
+        },
+        client_files.to_vec(),
+    );
+    transfer.send_config(&action, &options)?;
+
+    let path = std::path::absolute(&args.path).unwrap_or_else(|_| args.path.clone().into());
+    let local_names = transfer.recv_files(&path)?;
+    transfer.recv_exit()?;
+    transfer.server_exit(&format_saved_files(&local_names, &args.path));
+    Ok(())
+}
+
+/// Port of Go `TszMain`.
+pub fn tsz_main(mut args: TszArgs) -> i32 {
+    args.base.normalize();
+
+    let files = match check_paths_readable(&args.files, args.base.directory) {
+        Ok(files) => files,
+        Err(e) => {
+            eprintln!("{e}");
+            return -1;
+        }
+    };
+    if args.base.overwrite
+        && let Err(e) = check_duplicate_names(&files)
+    {
+        eprintln!("{e}");
+        return -2;
+    }
+
+    if args.base.binary && cfg!(windows) {
+        println!("Binary download on Windows is not supported, auto switch to base64 mode.");
+        args.base.binary = false;
+    }
+
+    print_trigger("S", unique_id(cfg!(windows)));
+
+    let mut transfer = Transfer::new(Box::new(std::io::stdout()));
+    spawn_input_pump(&transfer);
+
+    if let Err(err) = send_files(&mut transfer, &mut args, files) {
+        transfer.server_error(&err);
+    }
+    0
+}
+
+fn send_files(
+    transfer: &mut Transfer,
+    args: &mut TszArgs,
+    mut files: Vec<crate::proto::source_file::SourceFile>,
+) -> Result<(), TrzszError> {
+    let action = transfer.recv_action()?;
+    if !action.confirm {
+        transfer.server_exit("Cancelled");
+        return Ok(());
+    }
+    if args.base.binary && !action.support_binary {
+        args.base.binary = false;
+    }
+    if args.base.fork && !action.support_fork {
+        return Err(TrzszError::simple(
+            "The client doesn't support fork to background",
+        ));
+    }
+    if args.base.directory && !action.support_directory {
+        return Err(TrzszError::simple(
+            "The client doesn't support transfer directory",
+        ));
+    }
+
+    let options = send_config_options(&args.base, args.base.binary, Vec::new(), Vec::new());
+    transfer.send_config(&action, &options)?;
+    transfer.send_files(&mut files)?;
+    let msg = transfer.recv_exit()?;
+    transfer.server_exit(&msg);
+    Ok(())
+}

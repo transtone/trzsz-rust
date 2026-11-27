@@ -7,6 +7,9 @@ pub mod buffer;
 pub mod encoding;
 pub mod error;
 pub mod escape;
+pub mod pipeline;
+pub mod source_file;
+pub mod transfer;
 pub mod version;
 
 pub use buffer::{TimeoutHandle, TrzszBuffer};
@@ -15,5 +18,10 @@ pub use error::TrzszError;
 pub use escape::{
     ESCAPE_LEADER_BYTE, EscapeTable, escape_chars_to_table, escape_data, get_escape_chars,
     unescape_data,
+};
+pub use source_file::{SourceFile, TargetFile, check_paths_readable, format_saved_files};
+pub use transfer::{
+    PROTOCOL_VERSION, PROTOCOL_VERSION2, PROTOCOL_VERSION3, PROTOCOL_VERSION4, Progress, Transfer,
+    TransferAction, TransferConfig, affected_by_windows, set_affected_by_windows,
 };
 pub use version::TrzszVersion;

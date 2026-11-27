@@ -10,11 +10,14 @@ use super::error::TrzszError;
 pub const ESCAPE_LEADER_BYTE: u8 = 0xEE;
 
 /// Port of Go `escapeTable`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EscapeTable {
     total_count: usize,
     escape_codes: [Option<u8>; 256],
     unescape_codes: [Option<u8>; 256],
+    /// The `[key, escape-code]` pairs in their original order, so that the
+    /// table can be marshalled back to the same JSON the Go peer sent.
+    pairs: Vec<(u8, u8)>,
 }
 
 impl Default for EscapeTable {
@@ -23,6 +26,7 @@ impl Default for EscapeTable {
             total_count: 0,
             escape_codes: [None; 256],
             unescape_codes: [None; 256],
+            pairs: Vec::new(),
         }
     }
 }
@@ -55,6 +59,7 @@ pub fn get_escape_chars(escape_all: bool) -> Vec<[u8; 2]> {
 pub fn escape_chars_to_table(escape_chars: &[[u8; 2]]) -> Result<EscapeTable, TrzszError> {
     let mut table = EscapeTable {
         total_count: escape_chars.len(),
+        pairs: escape_chars.iter().map(|&[k, c]| (k, c)).collect(),
         ..EscapeTable::default()
     };
     for &[key, code] in escape_chars {
@@ -62,6 +67,60 @@ pub fn escape_chars_to_table(escape_chars: &[[u8; 2]]) -> Result<EscapeTable, Tr
         table.unescape_codes[code as usize] = Some(key);
     }
     Ok(table)
+}
+
+/// Encode one escape char pair the way Go's `unicode.MarshalJSON` does:
+/// ISO-8859-1 code points as a JSON string (e.g. `"\u00ee1"`).
+pub fn escape_pair_to_chars(pair: [u8; 2]) -> [String; 2] {
+    [
+        char::from(pair[0]).to_string(),
+        [char::from(ESCAPE_LEADER_BYTE), char::from(pair[1])]
+            .iter()
+            .collect(),
+    ]
+}
+
+/// Port of Go `escapeCharsToTable` when the chars come from JSON.
+pub fn escape_chars_from_json(chars: &[Vec<String>]) -> Result<EscapeTable, TrzszError> {
+    let mut pairs = Vec::with_capacity(chars.len());
+    for pair in chars {
+        let invalid = || TrzszError::simple(format!("Escape chars invalid: {pair:?}"));
+        if pair.len() != 2 {
+            return Err(invalid());
+        }
+        let key = latin1_bytes(&pair[0]).ok_or_else(invalid)?;
+        if key.len() != 1 {
+            return Err(invalid());
+        }
+        let code = latin1_bytes(&pair[1]).ok_or_else(invalid)?;
+        if code.len() != 2 || code[0] != ESCAPE_LEADER_BYTE {
+            return Err(invalid());
+        }
+        pairs.push([key[0], code[1]]);
+    }
+    escape_chars_to_table(&pairs)
+}
+
+fn latin1_bytes(s: &str) -> Option<Vec<u8>> {
+    s.chars().map(|c| u8::try_from(u32::from(c)).ok()).collect()
+}
+
+impl serde::Serialize for EscapeTable {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.pairs.len()))?;
+        for pair in &self.pairs {
+            seq.serialize_element(&escape_pair_to_chars([pair.0, pair.1]))?;
+        }
+        seq.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for EscapeTable {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let chars = Vec::<Vec<String>>::deserialize(deserializer)?;
+        escape_chars_from_json(&chars).map_err(serde::de::Error::custom)
+    }
 }
 
 /// Port of Go `escapeData`.
