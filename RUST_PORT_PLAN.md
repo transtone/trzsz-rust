@@ -185,7 +185,7 @@ rust/
 | P3 | PTY（portable-pty）、触发串检测、`trzsz` 客户端传输、进度条、OSC52、拖拽路径解析、拖拽/OSC52 开关 | `pty_*.go`、`filter.go`、`progress.go`、`drag.go`、`osc52` 分支 |
 | P4 | relay（`-r`，ACT/CFG 改写）、tmux CC 编解码基础件 | `relay.go`、`tmuxcc.go` |
 
-实测统计：约 9.5k 行 Rust、90 个测试（88 通过 + 2 ignored ）、15 个提交。
+实测统计（`cargo test -- --list` / 行数实测）：**94 个测试**（92 通过 + 2 ignored）`、`6,499 行`src/` + `1,435 行`tests/`、`16 个提交`、release 二进制 `trz` 1.8 MB / `tsz` 1.8 MB / `trzsz` 1.5 MB。
 
 ### 已用 Go 真机对拍的路径
 
