@@ -185,7 +185,7 @@ rust/
 | P3 | PTY（portable-pty）、触发串检测、`trzsz` 客户端传输、进度条、OSC52、拖拽路径解析、拖拽/OSC52 开关 | `pty_*.go`、`filter.go`、`progress.go`、`drag.go`、`osc52` 分支 |
 | P4 | relay（`-r`，ACT/CFG 改写）、tmux CC 编解码基础件 | `relay.go`、`tmuxcc.go` |
 
-实测统计（`cargo test -- --list` / 行数实测）：**96 个测试**（94 通过 + 2 ignored）`、`6.7k 行`src/` + `1.5k 行`tests/`、`20 个提交`、release 二进制 `trz` 1.8 MB / `tsz` 1.8 MB / `trzsz` 1.5 MB。
+实测统计（`cargo test -- --list` / 行数实测）：**102 个测试**（100 通过 + 2 ignored）`、`6.9k 行`src/` + `1.5k 行`tests/`、`22 个提交`、release 二进制 `trz` 1.8 MB / `tsz` 1.8 MB / `trzsz` 1.5 MB。
 
 ### 已用 Go 真机对拍的路径
 
@@ -204,7 +204,7 @@ rust/
 | `trzsz -r` 的 tunnel relay、tmux CC 实时链路（`%output` 帧、`%begin/%end` ack、`resetToStandby`） | 需要真实 `tmux -CC` 会话 |
 | `trzsz <cmd>` 的 pty 端到端（`tests/wrapper_e2e.rs` 标 `#[ignore]`） | ConPTY 启动发 `\x1b[6n` 询问光标位置，管道环境不应答会阻塞 |
 | 拖拽上传接线（`uploadDragFiles`） | 需交互终端与真实拖拽事件 |
-| `-z/--zmodem` | 按第 8 节决策保持 exec 外部 lrzsz，尚未接线 |
+| `-z/--zmodem` 的**进程接线** | 按第 8 节决策保持 exec 外部 lrzsz；握手检测（`src/zmodem.rs`）已移植并覆盖 Go 的全部用例，剩下的是 `rz`/`sz` 的 spawn 与双向管道（需装 lrzsz 才能验证） |
 | `-e` escape-all 全量回归、`tmux_pane_width` 自适配 | 同上，依赖真终端 |
 
 ### 已知偏差（有意为之，均记录在代码注释）
