@@ -13,6 +13,7 @@ pub mod relay;
 pub mod tmuxcc;
 pub mod version;
 pub mod wrapper;
+pub mod zmodem;
 
 pub use app::{trz_main, tsz_main};
 pub use cli::{BaseArgs, BufSize, Compress, TrzArgs, TrzszArgs, TszArgs};
