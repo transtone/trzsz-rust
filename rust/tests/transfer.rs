@@ -637,3 +637,42 @@ fn fork_flag_is_sent_over_the_tunnel() {
             .unwrap_or(false)
     );
 }
+
+/// Pseudo-random, incompressible payload (deterministic).
+fn incompressible(len: usize) -> Vec<u8> {
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state & 0xff) as u8
+        })
+        .collect()
+}
+
+/// Streaming sender, incompressible payload (>= 3 blocks so the profitability
+/// probe runs), base64 mode with a size that is not a multiple of 3.
+#[test]
+fn streaming_incompressible_base64() {
+    let payload = incompressible(300_001);
+    let names = run_client_to_server(false, 4, &payload, "random.bin");
+    assert_eq!(names, vec!["random.bin".to_string()]);
+}
+
+/// Streaming sender, incompressible payload in binary mode.
+#[test]
+fn streaming_incompressible_binary() {
+    let payload = incompressible(300_000);
+    let names = run_client_to_server(true, 4, &payload, "random-bin.bin");
+    assert_eq!(names, vec!["random-bin.bin".to_string()]);
+}
+
+/// Streaming sender with compression: the profitability probe says "yes" and
+/// the zstd stream is produced piece by piece.
+#[test]
+fn streaming_compressible() {
+    let payload: Vec<u8> = b"trzsz streaming test line\n".repeat(120_000);
+    let names = run_client_to_server(false, 4, &payload, "text.log");
+    assert_eq!(names, vec!["text.log".to_string()]);
+}

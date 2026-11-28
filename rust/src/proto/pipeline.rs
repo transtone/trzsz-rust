@@ -1,6 +1,6 @@
 //! Port of `trzsz/pipeline.go` and the V3 file name exchange of `trzsz/append.go`.
 
-use std::io::Read;
+use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
@@ -38,24 +38,61 @@ impl Transfer {
         (false, false)
     }
 
-    /// Port of Go `isCompressionProfitable`.
-    fn is_compression_profitable(data: &[u8]) -> bool {
-        if data.is_empty() {
-            return false;
-        }
-        let Ok(compressed) = zstd::encode_all(data, 3) else {
-            return false;
+    /// Port of Go `isCompressionProfitable`: sample up to three 128 KiB blocks
+    /// and treat the file as already compressed when two of them do not shrink.
+    fn is_compression_profitable(source: &mut SendSource, size: i64) -> Result<bool, TrzszError> {
+        const BLOCK: i64 = 128 << 10;
+        let Some(file) = source.as_file_mut() else {
+            // Go: `if file == nil { return true, nil }` (archives).
+            return Ok(true);
         };
-        compressed.len() < data.len()
+        let position =
+            std::io::Seek::stream_position(file).map_err(|e| TrzszError::simple(e.to_string()))?;
+
+        let mut compressed_count = 0;
+        let probes: Vec<i64> = {
+            let mut probes = Vec::new();
+            if size >= BLOCK {
+                probes.push(position as i64);
+            }
+            if size >= 2 * BLOCK {
+                probes.push(position as i64 + size - BLOCK);
+            }
+            if size >= 3 * BLOCK {
+                probes.push(position as i64 + size / 2 - BLOCK / 2);
+            }
+            probes
+        };
+
+        for probe in probes {
+            std::io::Seek::seek(file, std::io::SeekFrom::Start(probe as u64))
+                .map_err(|e| TrzszError::simple(e.to_string()))?;
+            let mut block = vec![0u8; BLOCK as usize];
+            std::io::Read::read_exact(file, &mut block)
+                .map_err(|e| TrzszError::simple(e.to_string()))?;
+            let compressed = zstd::encode_all(block.as_slice(), 3)
+                .map_err(|e| TrzszError::simple(format!("Zstd compress error: {e}")))?;
+            if compressed.len() as i64 > BLOCK * 98 / 100 {
+                compressed_count += 1;
+            }
+        }
+
+        std::io::Seek::seek(file, std::io::SeekFrom::Start(position))
+            .map_err(|e| TrzszError::simple(e.to_string()))?;
+        Ok(compressed_count < 2)
     }
 
     /// Port of Go `sendCompressFlag`.
-    fn send_compress_flag(&mut self, data: &[u8]) -> Result<bool, TrzszError> {
-        let (fixed, compress) = self.is_compress_fixed(data.len() as i64);
+    fn send_compress_flag(
+        &mut self,
+        source: &mut SendSource,
+        size: i64,
+    ) -> Result<bool, TrzszError> {
+        let (fixed, compress) = self.is_compress_fixed(size);
         if fixed {
             return Ok(compress);
         }
-        let compress = Self::is_compression_profitable(data);
+        let compress = Self::is_compression_profitable(source, size)?;
         self.send_line("COMP", if compress { "true" } else { "false" })?;
         Ok(compress)
     }
@@ -158,56 +195,98 @@ impl Transfer {
     }
 
     /// Port of Go `sendFileDataV2`.
+    ///
+    /// The payload is streamed in `CHUNK_SIZE` pieces: nothing holds the whole
+    /// file in memory. Compression is applied through a streaming zstd encoder
+    /// and base64 stays one continuous stream across chunks, exactly like Go's
+    /// writer chain.
     pub fn send_file_data_v2(
         &mut self,
         source: &mut SendSource,
         size: i64,
     ) -> Result<Vec<u8>, TrzszError> {
-        let mut data = Vec::with_capacity(size.max(0) as usize);
-        source
-            .read_to_end(&mut data)
-            .map_err(|e| TrzszError::simple(format!("Read file error: {e}")))?;
-        if data.len() as i64 != size {
-            return Err(TrzszError::simple(format!(
-                "EOF but step [{}] <> size [{size}]",
-                data.len()
-            )));
-        }
-
-        let compress = self.send_compress_flag(&data)?;
-        let payload = if compress {
-            zstd::encode_all(data.as_slice(), 3)
-                .map_err(|e| TrzszError::simple(format!("Zstd compress error: {e}")))?
-        } else {
-            data.clone()
-        };
-
-        // In base64 mode the receiver sees one continuous base64 stream spread
-        // over all DATA chunks (Go uses a streaming encoder), so the encoding
-        // has to happen before the payload is cut into chunks.
-        let encoded = if self.config.binary {
-            None
-        } else {
-            Some(base64::engine::general_purpose::STANDARD.encode(&payload))
-        };
-        let payload = match &encoded {
-            Some(text) => text.as_bytes(),
-            None => payload.as_slice(),
-        };
+        let compress = self.send_compress_flag(source, size)?;
 
         let mut hasher = Md5::new();
-        hasher.update(&data);
+        let mut base64 = Base64Stream::default();
+        let mut encoder = if compress {
+            Some(
+                zstd::stream::write::Encoder::new(ChunkSink::default(), 3)
+                    .map_err(|e| TrzszError::simple(format!("Zstd compress error: {e}")))?,
+            )
+        } else {
+            None
+        };
 
-        for chunk in payload.chunks(CHUNK_SIZE) {
+        let mut remaining = size;
+        let mut buffer = vec![0u8; CHUNK_SIZE];
+        while remaining > 0 {
             self.check_stop()?;
-            let begin = Instant::now();
-            let escaped = self.encode_payload_chunk(chunk);
-            self.send_chunk(&escaped)?;
-            self.set_last_chunk_time(begin.elapsed());
+            let want = buffer.len().min(remaining as usize);
+            let n = std::io::Read::read(source, &mut buffer[..want])
+                .map_err(|e| TrzszError::simple(format!("Read file error: {e}")))?;
+            if n == 0 {
+                return Err(TrzszError::simple(format!(
+                    "EOF but step [{}] <> size [{size}]",
+                    size - remaining
+                )));
+            }
+            remaining -= n as i64;
+            hasher.update(&buffer[..n]);
+
+            let piece = buffer[..n].to_vec();
+            match encoder.as_mut() {
+                Some(encoder) => {
+                    std::io::Write::write_all(encoder, &piece)
+                        .map_err(|e| TrzszError::simple(format!("Zstd compress error: {e}")))?;
+                    encoder
+                        .flush()
+                        .map_err(|e| TrzszError::simple(format!("Zstd compress error: {e}")))?;
+                    let produced = encoder.get_mut().take();
+                    if !produced.is_empty() {
+                        self.send_payload_chunk(&produced, &mut base64)?;
+                    }
+                }
+                None => self.send_payload_chunk(&piece, &mut base64)?,
+            }
         }
+
+        if let Some(encoder) = encoder {
+            let mut sink = encoder
+                .finish()
+                .map_err(|e| TrzszError::simple(format!("Zstd compress error: {e}")))?;
+            let tail = sink.take();
+            if !tail.is_empty() {
+                self.send_payload_chunk(&tail, &mut base64)?;
+            }
+        }
+        if let Some(tail) = base64.finish() {
+            self.send_chunk(&tail)?;
+        }
+
         self.send_chunk(&[])?;
         self.recv_final_ack(size)?;
         Ok(hasher.finalize().to_vec())
+    }
+
+    /// Encode (escape or base64) and send one payload piece.
+    fn send_payload_chunk(
+        &mut self,
+        payload: &[u8],
+        base64: &mut Base64Stream,
+    ) -> Result<(), TrzszError> {
+        let begin = Instant::now();
+        if self.config.binary {
+            let escaped = self.encode_payload_chunk(payload);
+            self.send_chunk(&escaped)?;
+        } else {
+            let text = base64.encode(payload);
+            if !text.is_empty() {
+                self.send_chunk(&text)?;
+            }
+        }
+        self.set_last_chunk_time(begin.elapsed());
+        Ok(())
     }
 
     /// Port of Go `recvFileDataV2`.
@@ -445,4 +524,55 @@ impl Transfer {
 struct RecvChunk {
     data: Vec<u8>,
     encoded_len: String,
+}
+
+/// Collects zstd output so it can be sent as soon as a piece is produced.
+#[derive(Default)]
+struct ChunkSink(Vec<u8>);
+
+impl ChunkSink {
+    fn take(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl std::io::Write for ChunkSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Streaming base64 encoder: quanta are emitted as soon as three bytes are
+/// available, so the encoded stream stays continuous across chunks.
+#[derive(Default)]
+struct Base64Stream {
+    pending: Vec<u8>,
+}
+
+impl Base64Stream {
+    fn encode(&mut self, payload: &[u8]) -> Vec<u8> {
+        let mut buf = std::mem::take(&mut self.pending);
+        buf.extend_from_slice(payload);
+        let take = buf.len() - buf.len() % 3;
+        self.pending = buf[take..].to_vec();
+        base64::engine::general_purpose::STANDARD
+            .encode(&buf[..take])
+            .into_bytes()
+    }
+
+    fn finish(&mut self) -> Option<Vec<u8>> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let pending = std::mem::take(&mut self.pending);
+        Some(
+            base64::engine::general_purpose::STANDARD
+                .encode(pending)
+                .into_bytes(),
+        )
+    }
 }

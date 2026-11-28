@@ -165,3 +165,48 @@ fn rust_client_downloads_from_go_tsz() {
     let _ = std::fs::remove_dir_all(&src_dir);
     let _ = std::fs::remove_dir_all(&dst_dir);
 }
+
+/// The streaming sender must stay wire compatible with Go: send a multi-megabyte
+/// incompressible file (so the profitability probe picks "no compression").
+#[test]
+fn rust_client_uploads_large_incompressible_to_go_trz() {
+    let Some(trz) = go_bin("TRZSZ_GO_TRZ") else {
+        eprintln!("skipped: TRZSZ_GO_TRZ is not set");
+        return;
+    };
+
+    let src_dir = temp_dir("big-src");
+    let dst_dir = temp_dir("big-dst");
+    let mut state: u64 = 0x243F_6A88_85A3_08D3;
+    let payload: Vec<u8> = (0..2_000_003)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state & 0xff) as u8
+        })
+        .collect();
+    let src_path = src_dir.join("big.bin");
+    std::fs::write(&src_path, &payload).unwrap();
+    let mut files =
+        check_paths_readable(&[src_path.to_string_lossy().into_owned()], false).unwrap();
+
+    let (mut client, server) = connect(&trz, &[], &dst_dir);
+    client
+        .send_action(
+            true,
+            Some(&TrzszVersion::parse("1.2.0").unwrap()),
+            cfg!(windows),
+        )
+        .unwrap();
+    client.recv_config().unwrap();
+    let names = client.send_files(&mut files).unwrap();
+    client.client_exit(&format_saved_files(&names, "")).unwrap();
+    assert_eq!(server.wait(), 0);
+
+    let saved = std::fs::read(dst_dir.join("big.bin")).expect("the Go server saved the file");
+    assert_eq!(saved.len(), payload.len());
+    assert!(saved == payload, "content mismatch after streaming upload");
+    let _ = std::fs::remove_dir_all(&src_dir);
+    let _ = std::fs::remove_dir_all(&dst_dir);
+}
