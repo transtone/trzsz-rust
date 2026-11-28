@@ -3,7 +3,10 @@
 //!
 //! Go shells out to the external `lrzsz` binaries (decision recorded in
 //! `RUST_PORT_PLAN.md` §8), so the process plumbing is the same shape: this
-//! module only answers "is zmodem starting, and in which direction".
+//! module only answers "is zmodem starting, and in which direction", plus the
+//! process plumbing that launches the client (`launchZmodemCmd`).
+
+use crate::proto::error::TrzszError;
 
 /// Go's `kZDLE`.
 pub const ZDLE: u8 = 0x18;
@@ -139,6 +142,130 @@ pub fn finish_marker() -> &'static [u8] {
     OVER_AND_OUT
 }
 
+/// The lrzsz binaries (overridable so tests can substitute stubs).
+fn sz_program() -> String {
+    std::env::var("TRZSZ_ZMODEM_SZ").unwrap_or_else(|_| "sz".to_string())
+}
+
+fn rz_program() -> String {
+    std::env::var("TRZSZ_ZMODEM_RZ").unwrap_or_else(|_| "rz".to_string())
+}
+
+/// Port of Go `zmodemTransfer.uploadFiles` argument construction: files are sent
+/// relative to the directory of the first one.
+pub fn sz_args(files: &[String], auto_rename: bool) -> (std::path::PathBuf, Vec<String>) {
+    let work_dir = files
+        .first()
+        .and_then(|file| std::path::Path::new(file).parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+
+    let mut args = vec![
+        "-v".to_string(),
+        "-e".to_string(),
+        "-b".to_string(),
+        "-B".to_string(),
+        "32768".to_string(),
+    ];
+    if auto_rename {
+        args.push("-E".to_string());
+    }
+    for file in files {
+        let path = std::path::Path::new(file);
+        if path
+            .parent()
+            .map(|p| p == work_dir.as_path())
+            .unwrap_or(false)
+        {
+            args.push(
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| file.clone()),
+            );
+        } else {
+            args.push(file.clone());
+        }
+    }
+    (work_dir, args)
+}
+
+/// Port of Go `zmodemTransfer.downloadFiles` argument construction.
+pub fn rz_args(auto_rename: bool) -> Vec<String> {
+    let mut args = vec![
+        "-v".to_string(),
+        "-e".to_string(),
+        "-b".to_string(),
+        "-B".to_string(),
+        "32768".to_string(),
+    ];
+    if auto_rename {
+        args.push("-E".to_string());
+    }
+    args
+}
+
+/// A running lrzsz client.
+pub struct ZmodemProcess {
+    pub child: std::process::Child,
+    pub stdin: std::process::ChildStdin,
+    pub stdout: std::process::ChildStdout,
+    pub stderr: std::process::ChildStderr,
+}
+
+/// Port of Go `zmodemTransfer.launchZmodemCmd`.
+pub fn spawn(
+    program: &str,
+    args: &[String],
+    dir: &std::path::Path,
+) -> Result<ZmodemProcess, TrzszError> {
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| TrzszError::simple(format!("run {program} client failed: {e}")))?;
+
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| TrzszError::simple("cmd stdin pipe failed"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| TrzszError::simple("cmd stdout pipe failed"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| TrzszError::simple("cmd stderr pipe failed"))?;
+
+    Ok(ZmodemProcess {
+        child,
+        stdin,
+        stdout,
+        stderr,
+    })
+}
+
+/// Launch the client for the detected direction.
+pub fn launch(
+    transfer: &ZmodemTransfer,
+    files: &[String],
+    download_path: &std::path::Path,
+) -> Result<ZmodemProcess, TrzszError> {
+    match transfer.direction {
+        ZmodemDirection::Upload => {
+            let (dir, args) = sz_args(files, transfer.auto_rename);
+            spawn(&sz_program(), &args, &dir)
+        }
+        ZmodemDirection::Download => {
+            spawn(&rz_program(), &rz_args(transfer.auto_rename), download_path)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +343,62 @@ mod tests {
         let detected = detect_zmodem(b"**\x18B00000000000000", true).unwrap();
         assert!(detected.auto_rename);
         assert_eq!(detected.direction, ZmodemDirection::Download);
+    }
+
+    /// Port of Go `uploadFiles`: the working dir is the first file's dir and the
+    /// names are sent relative to it.
+    #[test]
+    fn sz_arguments_match_go() {
+        let files = vec!["/tmp/a/one.bin".to_string(), "/tmp/a/two.bin".to_string()];
+        let (dir, args) = sz_args(&files, false);
+        assert_eq!(dir, std::path::Path::new("/tmp/a"));
+        assert_eq!(
+            &args[..5],
+            &["-v", "-e", "-b", "-B", "32768"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()[..]
+        );
+        assert_eq!(&args[5..], &["one.bin", "two.bin"]);
+
+        let (_, args) = sz_args(&files, true);
+        assert_eq!(args[5], "-E");
+        assert_eq!(&args[6..], &["one.bin", "two.bin"]);
+    }
+
+    #[test]
+    fn rz_arguments_match_go() {
+        assert_eq!(rz_args(false), vec!["-v", "-e", "-b", "-B", "32768"]);
+        assert_eq!(rz_args(true), vec!["-v", "-e", "-b", "-B", "32768", "-E"]);
+    }
+
+    /// The process plumbing: a passthrough stub stands in for `rz`/`sz` so the
+    /// pipes can be exercised without lrzsz installed.
+    #[test]
+    fn spawn_pipes_bytes_through_a_stub() {
+        #[cfg(windows)]
+        let (program, args) = (
+            "powershell",
+            vec![
+                "-NoProfile".to_string(),
+                "-Command".to_string(),
+                "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())"
+                    .to_string(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (program, args) = ("cat", Vec::<String>::new());
+
+        let dir = std::env::current_dir().unwrap();
+        let mut process = spawn(program, &args, &dir).expect("spawn the stub");
+
+        let payload = b"zmodem passthrough payload".to_vec();
+        std::io::Write::write_all(&mut process.stdin, &payload).unwrap();
+        drop(process.stdin);
+
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut process.stdout, &mut out).unwrap();
+        assert_eq!(out, payload, "the stub must echo the bytes verbatim");
+        let _ = process.child.wait();
     }
 }
