@@ -172,3 +172,46 @@ rust/
 仅剩 2 个执行顺序问题（不改变最终功能）：
 1. Windows 支持放在 P1 就打通，还是 P3 收口？（计划默认 P3，P1 只用 `#[cfg]` 留出接口。）
 2. P5 之后删除 Go 代码，还是长期双实现？
+
+## 9. 迁移进度（`rust` 分支实测，2026-08）
+
+### 已完成
+
+| 阶段 | 内容 | 对应 Go |
+|---|---|---|
+| P0 | crate 骨架、`trz`/`tsz`/`trzsz` 三 bin、clap 参数、CI（三平台 fmt/clippy/test） | `cmd/*`、`trzsz` 的 arg 定义 |
+| P1 | 协议基础：`error`/`encoding`/`buffer`/`escape`/`version`；`transfer` 状态机；`pipeline`（V2/V3）；`trz`/`tsz` CLI | `comm.go`、`buffer.go`、`escape.go`、`transfer.go`、`pipeline.go` |
+| P2 | 断点续传（prefix hash）、目录（archive 流）、tunnel（TCP hello）、`-f` fork、`~/.trzsz.conf` | `append.go`、`archive.go`、`transfer.go`(tunnel)、`comm.go`(fork/config) |
+| P3 | PTY（portable-pty）、触发串检测、`trzsz` 客户端传输、进度条、OSC52、拖拽路径解析、拖拽/OSC52 开关 | `pty_*.go`、`filter.go`、`progress.go`、`drag.go`、`osc52` 分支 |
+| P4 | relay（`-r`，ACT/CFG 改写）、tmux CC 编解码基础件 | `relay.go`、`tmuxcc.go` |
+
+实测统计：约 9.5k 行 Rust、90 个测试（88 通过 + 2 ignored ）、15 个提交。
+
+### 已用 Go 真机对拍的路径
+
+- 单文件上传 / 下载（base64 与 Windows `"!\n"` 帧）
+- 目录上传（Rust 归档 → Go `trz` 解包）/ 下载（Go `tsz -d` 归档 → Rust 解包）
+- 断点续传双向（Rust 发送端 / Rust 接收端 各自对 Go）
+- 自身 CLI 当服务端（`tests/cli_servers.rs`）
+
+对拍方法：`TRZSZ_GO_TRZ` / `TRZSZ_GO_TSZ` 指向 Go 二进制，测试自动启用，否则跳过。
+
+### 未完成 / 待环境验证
+
+| 项 | 原因 |
+|---|---|
+| `trzsz -r` 的 tunnel relay、tmux CC 实时链路（`%output` 帧、`%begin/%end` ack、`resetToStandby`） | 需要真实 `tmux -CC` 会话 |
+| `trzsz <cmd>` 的 pty 端到端（`tests/wrapper_e2e.rs` 标 `#[ignore]`） | ConPTY 启动发 `\x1b[6n` 询问光标位置，管道环境不应答会阻塞 |
+| 拖拽上传接线（`uploadDragFiles`） | 需交互终端与真实拖拽事件 |
+| `-z/--zmodem` | 按第 8 节决策保持 exec 外部 lrzsz，尚未接线 |
+| `-e` escape-all 全量回归、`tmux_pane_width` 自适配 | 同上，依赖真终端 |
+
+### 已知偏差（有意为之，均记录在代码注释）
+
+1. **整文件进内存**：`send_file_data_v2` / `recv_file_data_v2` 读取或缓存整个载荷（含压缩/归档路径），Go 是流式。大文件内存占用远高于 Go，P2 之后的优化点。
+2. **进度条颜色梯度用 RGB 线性混合**，Go 用 `go-colorful` 的 Luv；颜色不同、几何一致。
+3. **zlib 压缩字节不保证与 Go 逐字节相同**（miniz vs Go `compress/flate`），但双方可互解，已用 CPython `zlib` 向量验证。
+4. **zstd 压缩等级固定 3**（Go `klauspost/zstd` 默认），不保证字节相同。
+5. **拖拽的 Cygwin 路径兜底**（Go 调 `cygpath`）未实现，只做 MSYS `/c/...` 转换。
+6. **`fork` 父进程未把 stdin 切 raw**（Go 转发时 `MakeRaw`），交互式首行输入可能有行缓冲差异。
+7. 语言标签 `lang` 发送 `"rs"` 而非 `"go"`（对端忽略此字段）。
