@@ -10,6 +10,7 @@ pub mod progress;
 pub mod proto;
 pub mod pty;
 pub mod relay;
+pub mod tmuxcc;
 pub mod version;
 pub mod wrapper;
 

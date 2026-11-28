@@ -239,7 +239,14 @@ impl TextProgressBar {
     }
 
     fn write_progress(&mut self, text: &str) {
-        let _ = self.writer.write_all(text.as_bytes());
+        // Go `writeProgress`: inside tmux control mode the output is escaped and
+        // prefixed so it lands in the right pane.
+        if self.tmux_prefix.is_empty() {
+            let _ = self.writer.write_all(text.as_bytes());
+        } else {
+            let encoded = crate::tmuxcc::encode_tmux_output(&self.tmux_prefix, text.as_bytes());
+            let _ = self.writer.write_all(&encoded);
+        }
         let _ = self.writer.flush();
     }
 
