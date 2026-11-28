@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use base64::Engine;
 use md5::{Digest, Md5};
+use zstd::stream::raw::Operation;
 
 use super::archive::{ArchiveReader, RecvTarget, SendSource};
 use super::error::TrzszError;
@@ -297,81 +298,79 @@ impl Transfer {
     ) -> Result<Vec<u8>, TrzszError> {
         let compress = self.recv_compress_flag(size)?;
         let mut hasher = Md5::new();
-
-        if compress {
-            let mut encoded: Vec<u8> = Vec::new();
-            loop {
-                let chunk = self.recv_data_chunk()?;
-                self.send_chunk_ack(&chunk)?;
-                if chunk.data.is_empty() {
-                    break;
-                }
-                encoded.extend_from_slice(&chunk.data);
-            }
-            let raw = if self.config.binary {
-                // The compressed stream is escaped in binary mode; escape codes
-                // may be split across chunks, so unescape the whole stream.
-                let (buf, remaining) = unescape_data(&encoded, self.config.escape_table.as_ref())?;
-                if !remaining.is_empty() {
-                    return Err(TrzszError::simple(format!(
-                        "Unescape has bytes remaining: {remaining:?}"
-                    )));
-                }
-                buf
-            } else {
-                // DATA payloads are a plain (streaming) base64 stream, not the
-                // zlib + base64 codec used for `MD5`/strings.
-                base64::engine::general_purpose::STANDARD
-                    .decode(&encoded)
-                    .map_err(|e| TrzszError::simple(format!("Base64 decode error: {e}")))?
-            };
-            let decoded = zstd::decode_all(raw.as_slice())
-                .map_err(|e| TrzszError::simple(format!("Zstd decode error: {e}")))?;
-            if decoded.len() as i64 != size {
-                return Err(TrzszError::simple(format!(
-                    "SaveFile expected step {size} but was {}",
-                    decoded.len()
-                )));
-            }
-            hasher.update(&decoded);
-            target.write_chunk(self, &decoded)?;
-            if let Some(progress) = self.progress.as_mut() {
-                progress.on_step(size);
-            }
-            self.send_plain_ack(size)?;
-            return Ok(hasher.finalize().to_vec());
-        }
-
+        let mut payload = PayloadDecoder::new(self.config.binary, self.config.escape_table.clone());
+        // Go pipes the chunks through a zstd reader; here the raw zstd decoder is
+        // fed piece by piece so nothing has to be buffered.
+        let mut decode = if compress {
+            Some(
+                zstd::stream::raw::Decoder::new()
+                    .map_err(|e| TrzszError::simple(format!("New zstd reader error: {e}")))?,
+            )
+        } else {
+            None
+        };
+        let mut out = vec![0u8; 64 * 1024];
         let mut step: i64 = 0;
-        let mut leftover: Vec<u8> = Vec::new();
-        let mut pending: Vec<u8> = Vec::new();
+
         loop {
             let chunk = self.recv_data_chunk()?;
             let finished = chunk.data.is_empty();
             if !finished {
-                let raw = if self.config.binary {
-                    // An escape code may straddle a chunk boundary, keep the
-                    // tail around just like Go's `escapeReader`.
-                    pending.extend_from_slice(&chunk.data);
-                    let (buf, remaining) =
-                        unescape_data(&pending, self.config.escape_table.as_ref())?;
-                    pending = remaining;
-                    buf
-                } else {
-                    let mut text = std::mem::take(&mut leftover);
-                    text.extend_from_slice(&chunk.data);
-                    let take = text.len() - text.len() % 4;
-                    leftover = text[take..].to_vec();
-                    base64::engine::general_purpose::STANDARD
-                        .decode(&text[..take])
-                        .map_err(|e| TrzszError::simple(format!("Base64 decode error: {e}")))?
-                };
+                let raw = payload.decode(&chunk.data)?;
                 if !raw.is_empty() {
-                    hasher.update(&raw);
-                    target.write_chunk(self, &raw)?;
-                    step += raw.len() as i64;
-                    if let Some(progress) = self.progress.as_mut() {
-                        progress.on_step(step);
+                    match decode.as_mut() {
+                        Some(decoder) => {
+                            let mut offset = 0;
+                            loop {
+                                let status =
+                                    decoder.run_on_buffers(&raw[offset..], &mut out).map_err(
+                                        |e| TrzszError::simple(format!("Zstd decode error: {e}")),
+                                    )?;
+                                offset += status.bytes_read;
+                                if status.bytes_written > 0 {
+                                    let produced = &out[..status.bytes_written];
+                                    hasher.update(produced);
+                                    target.write_chunk(self, produced)?;
+                                    step += status.bytes_written as i64;
+                                    if let Some(progress) = self.progress.as_mut() {
+                                        progress.on_step(step);
+                                    }
+                                }
+                                if status.bytes_written == 0
+                                    && (status.bytes_read == 0 || offset >= raw.len())
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        None => {
+                            hasher.update(&raw);
+                            target.write_chunk(self, &raw)?;
+                            step += raw.len() as i64;
+                            if let Some(progress) = self.progress.as_mut() {
+                                progress.on_step(step);
+                            }
+                        }
+                    }
+                }
+            }
+            if finished {
+                // Drain whatever the decoder still holds.
+                if let Some(decoder) = decode.as_mut() {
+                    loop {
+                        let status = decoder
+                            .run_on_buffers(&[], &mut out)
+                            .map_err(|e| TrzszError::simple(format!("Zstd decode error: {e}")))?;
+                        if status.bytes_written == 0 {
+                            break;
+                        }
+                        let produced = &out[..status.bytes_written];
+                        hasher.update(produced);
+                        target.write_chunk(self, produced)?;
+                        step += status.bytes_written as i64;
+                        if let Some(progress) = self.progress.as_mut() {
+                            progress.on_step(step);
+                        }
                     }
                 }
             }
@@ -381,11 +380,7 @@ impl Transfer {
             }
         }
 
-        if !pending.is_empty() {
-            return Err(TrzszError::simple(format!(
-                "Unescape has bytes remaining: {pending:?}"
-            )));
-        }
+        payload.finish()?;
         if step != size {
             return Err(TrzszError::simple(format!(
                 "SaveFile expected step {size} but was {step}"
@@ -397,10 +392,6 @@ impl Transfer {
 
     fn send_plain_ack(&mut self, step: i64) -> Result<(), TrzszError> {
         self.write_all(format!("#SUCC:{step}{}", self.config.newline).as_bytes())
-    }
-
-    fn send_chunk_ack(&mut self, chunk: &RecvChunk) -> Result<(), TrzszError> {
-        self.send_chunk_ack_with_step(&chunk.encoded_len, 0)
     }
 
     fn send_chunk_ack_with_step(&mut self, len: &str, step: i64) -> Result<(), TrzszError> {
@@ -574,5 +565,64 @@ impl Base64Stream {
                 .encode(pending)
                 .into_bytes(),
         )
+    }
+}
+
+/// Streaming payload decoder: Go's `escapeReader` / `base64Reader` in front of
+/// the zstd reader. Both may hold a partial unit between chunks.
+struct PayloadDecoder {
+    binary: bool,
+    table: Option<super::escape::EscapeTable>,
+    escape_pending: Vec<u8>,
+    base64_pending: Vec<u8>,
+}
+
+impl PayloadDecoder {
+    fn new(binary: bool, table: Option<super::escape::EscapeTable>) -> Self {
+        Self {
+            binary,
+            table,
+            escape_pending: Vec::new(),
+            base64_pending: Vec::new(),
+        }
+    }
+
+    fn decode(&mut self, data: &[u8]) -> Result<Vec<u8>, TrzszError> {
+        if self.binary {
+            let mut buf = std::mem::take(&mut self.escape_pending);
+            buf.extend_from_slice(data);
+            let (decoded, remaining) = unescape_data(&buf, self.table.as_ref())?;
+            self.escape_pending = remaining;
+            return Ok(decoded);
+        }
+
+        let mut text = std::mem::take(&mut self.base64_pending);
+        text.extend_from_slice(data);
+        let take = text.len() - text.len() % 4;
+        self.base64_pending = text[take..].to_vec();
+        if take == 0 {
+            return Ok(Vec::new());
+        }
+        // DATA payloads are a plain (streaming) base64 stream, not the zlib +
+        // base64 codec used for `MD5` and strings.
+        base64::engine::general_purpose::STANDARD
+            .decode(&text[..take])
+            .map_err(|e| TrzszError::simple(format!("Base64 decode error: {e}")))
+    }
+
+    fn finish(&mut self) -> Result<(), TrzszError> {
+        if !self.escape_pending.is_empty() {
+            return Err(TrzszError::simple(format!(
+                "Unescape has bytes remaining: {:?}",
+                self.escape_pending
+            )));
+        }
+        if !self.base64_pending.is_empty() {
+            return Err(TrzszError::simple(format!(
+                "Base64 has bytes remaining: {:?}",
+                self.base64_pending
+            )));
+        }
+        Ok(())
     }
 }

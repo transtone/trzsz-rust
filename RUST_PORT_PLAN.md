@@ -185,7 +185,7 @@ rust/
 | P3 | PTY（portable-pty）、触发串检测、`trzsz` 客户端传输、进度条、OSC52、拖拽路径解析、拖拽/OSC52 开关 | `pty_*.go`、`filter.go`、`progress.go`、`drag.go`、`osc52` 分支 |
 | P4 | relay（`-r`，ACT/CFG 改写）、tmux CC 编解码基础件 | `relay.go`、`tmuxcc.go` |
 
-实测统计（`cargo test -- --list` / 行数实测）：**96 个测试**（94 通过 + 2 ignored）`、`6.6k 行`src/` + `1.5k 行`tests/`、`18 个提交`、release 二进制 `trz` 1.8 MB / `tsz` 1.8 MB / `trzsz` 1.5 MB。
+实测统计（`cargo test -- --list` / 行数实测）：**96 个测试**（94 通过 + 2 ignored）`、`6.7k 行`src/` + `1.5k 行`tests/`、`20 个提交`、release 二进制 `trz` 1.8 MB / `tsz` 1.8 MB / `trzsz` 1.5 MB。
 
 ### 已用 Go 真机对拍的路径
 
@@ -209,7 +209,7 @@ rust/
 
 ### 已知偏差（有意为之，均记录在代码注释）
 
-1. **接收端的压缩路径仍会缓冲**：`recv_file_data_v2` 在 `compress=true` 时先把整个压缩流收齐再解压（普通文件与归档都如此），Go 是流式。发送端已经改为流式（`send_file_data_v2` 按 32 KiB 分块、zstd 增量 flush、base64 跨块保持流式），所以内存大致从 `文件 + 压缩副本` 降为「文件 + 压缩块」。下一步：用 `std::io::pipe` + 解码线程做到接收端全流式（档案目标需要 `&mut Transfer`，需同步设计）。
+1. **两端均为流式**（已还完）：发送端按 32 KiB 分块读源、zstd 增量 flush、base64 跨块连续；接收端用 `zstd::stream::raw::Decoder` 逐块喂入并即时落盘/算 MD5，`PayloadDecoder` 负责 escape/base64 的跨块余量。没有整文件缓冲，只有 32-64 KiB 的块缓冲。
 2. **进度条颜色梯度用 RGB 线性混合**，Go 用 `go-colorful` 的 Luv；颜色不同、几何一致。
 3. **zlib 压缩字节不保证与 Go 逐字节相同**（miniz vs Go `compress/flate`），但双方可互解，已用 CPython `zlib` 向量验证。
 4. **zstd 压缩等级固定 3**（Go `klauspost/zstd` 默认），不保证字节相同。
