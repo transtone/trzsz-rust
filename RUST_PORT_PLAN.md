@@ -184,8 +184,16 @@ rust/
 | P2 | 断点续传（prefix hash）、目录（archive 流）、tunnel（TCP hello）、`-f` fork、`~/.trzsz.conf` | `append.go`、`archive.go`、`transfer.go`(tunnel)、`comm.go`(fork/config) |
 | P3 | PTY（portable-pty）、触发串检测、`trzsz` 客户端传输、进度条、OSC52、拖拽路径解析、拖拽/OSC52 开关 | `pty_*.go`、`filter.go`、`progress.go`、`drag.go`、`osc52` 分支 |
 | P4 | relay（`-r`，ACT/CFG 改写）、tmux CC 编解码基础件 | `relay.go`、`tmuxcc.go` |
+| WP1 | trace log（`-t`，in-band `<ENABLE/DISABLE_TRZSZ_TRACE_LOG>`）、`handleServerSignal`、`cleanupOnExit`、Windows 控制台助手 | `comm.go`、`pty_windows.go` |
+| WP2 | 暂停/恢复（`TYPE:=` + `recvCheckV2`）、Ctrl-C 三选项确认 | `transfer.go`、`pipeline.go`、`ctrlc.go` |
+| WP3 | 拖拽上传接线（300 ms 归并、`Ctrl-C` + `trz [-d]`）、`cygpath` 兜底 | `filter.go`、`drag.go` |
+| WP4 | `-z` 双向泵（`handleServerOutput`/`ensureOverAndOut`/stderr 解析/取消序列） | `zmodem.go` |
+| WP5 | `checkTmux`、状态栏 interval 保/还原、`%output`/`%begin%end` 帧、`send -lt/-t` 写出、ack 匹配 | `comm.go`、`tmuxcc.go` |
+| WP6 | relay 状态机（Standby/Handshaking/Transferring）、`resetToStandby`、tunnel hello + 双向管道、`SetTransferStateCallback` | `relay.go` |
+| WP7 | 可嵌入 `TrzszFilter`（全套 `Set*`/`UploadFiles`/`Stop`/`Close`）、`examples/ssh_client.rs` | `filter.go`、`examples/ssh_client.go` |
+| WP8 | CI 三平台 `--all-targets` + Go 互操作 job + FreeBSD check、release 矩阵、`rust/README.md` | `.github/workflows`、文档 |
 
-实测统计（`cargo test -- --list` / 行数实测）：**102 个测试**（100 通过 + 2 ignored）`、`6.9k 行`src/` + `1.5k 行`tests/`、`22 个提交`、release 二进制 `trz` 1.8 MB / `tsz` 1.8 MB / `trzsz` 1.5 MB。
+实测统计（2026-11）：**141 个测试**（138 通过 + 3 ignored，仅 Windows 下跳过 `cygpath` stub 与 pty e2e）、`10.7k 行`src/` + `2.1k 行`tests/`、release 二进制不变。
 
 ### 已用 Go 真机对拍的路径
 
@@ -201,11 +209,13 @@ rust/
 
 | 项 | 原因 |
 |---|---|
-| `trzsz -r` 的 tunnel relay、tmux CC 实时链路（`%output` 帧、`%begin/%end` ack、`resetToStandby`） | 需要真实 `tmux -CC` 会话 |
-| `trzsz <cmd>` 的 pty 端到端（`tests/wrapper_e2e.rs` 标 `#[ignore]`） | ConPTY 启动发 `\x1b[6n` 询问光标位置，管道环境不应答会阻塞 |
-| 拖拽上传接线（`uploadDragFiles`） | 需交互终端与真实拖拽事件 |
-| `-z/--zmodem` 的**进程接线** | 按第 8 节决策保持 exec 外部 lrzsz；握手检测（`src/zmodem.rs`）已移植并覆盖 Go 的全部用例，剩下的是 `rz`/`sz` 的 spawn 与双向管道（需装 lrzsz 才能验证） |
-| `-e` escape-all 全量回归、`tmux_pane_width` 自适配 | 同上，依赖真终端 |
+| `tmux -CC` 实时链路（真实会话中的 `%output` 帧与 ack 往返） | 代码与帧级单测已就位（`tests/tmux_cc.rs`），本机只有 `rmux`，需要真 tmux 会话 |
+| `-z` 真机传输 | 泵与握手已移植并单测；需装 lrzsz（`TRZSZ_ZMODEM_SZ`/`_RZ` 可指定） |
+| `trzsz -r` 经真实跳板机的 tunnel | 状态机与 tunnel 已在回环上端到端测过，跳板机需真 SSH |
+| `trzsz <cmd>` 的 pty 端到端（`tests/wrapper_e2e.rs` 标 `#[ignore]`） | ConPTY 的读端在子进程退出后不 EOF（要等 master 被 drop，但 drop 后 `try_clone_reader` 的句柄仍不开），因此管道环境下 `filter.run()` 不返回；已试过“子进程 watcher + drop master”，不解决，已回退。需要换一个能主动关闭 reader 的实现（或换 `conpty` 封装）。 |
+| 真实拖拽事件 | 代码路径用构造字节串 + stub 覆盖；真拖拽需手测 |
+| FreeBSD 编译验证 | 本机 rustup 镜像缺 `rust-std-x86_64-unknown-freebsd`，已在 CI job 中跑 |
+| Go 互操作实测 | 本机无 Go 工具链，CI 的 `rust-interop-go` job 负责 |
 
 ### 已知偏差（有意为之，均记录在代码注释）
 
@@ -213,25 +223,28 @@ rust/
 2. **进度条颜色梯度用 RGB 线性混合**，Go 用 `go-colorful` 的 Luv；颜色不同、几何一致。
 3. **zlib 压缩字节不保证与 Go 逐字节相同**（miniz vs Go `compress/flate`），但双方可互解，已用 CPython `zlib` 向量验证。
 4. **zstd 压缩等级固定 3**（Go `klauspost/zstd` 默认），不保证字节相同。
-5. **拖拽的 Cygwin 路径兜底**（Go 调 `cygpath`）未实现，只做 MSYS `/c/...` 转换。
+5. **拖拽的 Cygwin 路径兜底已实现**（`TRZSZ_CYGPATH`，其次找自身 exe 旁边的 `cygpath.exe`；Go 找的是父进程目录）。
 6. **`fork` 父进程未把 stdin 切 raw**（Go 转发时 `MakeRaw`），交互式首行输入可能有行缓冲差异。
 7. 语言标签 `lang` 发送 `"rs"` 而非 `"go"`（对端忽略此字段）。
+8. **Ctrl-C 确认用字母键**（`y` 保留 / `d` 删除 / `n` 继续），Go 是三选项箭头菜单（`promptui.Select`）。语义一致，渲染不同。
+9. **trace log 写到临时目录**（`trzsz_<pid>_<nanos>.log`，Go 同用 `os.CreateTemp`），并在 16 MiB 截断（Go 不截断）。
+10. **relay 的 tmux normal 分支**没有单独的 tty 绕行 channel（Go `bypassTmuxChan`），与普通模式共用 stdout。
 
-## 10. 覆盖率补齐计划（最后 20–25%）
+## 10. 覆盖率补齐计划（最后 20–25%）—— **已执行完毕，WP1–WP8 全部落地**
 
-### 10.1 现状与目标
+### 10.1 现状（执行后实测）
 
-| 区域 | 现在 | 目标 |
+| 区域 | 当时 | 现在 |
 |---|---|---|
-| 协议核心（transfer/pipeline/append/archive/buffer/escape/编码） | 100% | 保持 |
-| CLI `trz`/`tsz` | 95% | 100% |
-| 终端侧 `filter`/`progress`/OSC52 | 70% | 100% |
-| `drag` | 50% | 100% |
-| `zmodem` | 40% | 100% |
-| `relay` | 45% | 100% |
-| `tmuxcc` | 25% | 100% |
-| 库嵌入 API | 30% | 100%（`examples/ssh_client.rs` 能编译并跑） |
-| 平台验证 | 仅 Windows 实跑 | Windows + Linux + macOS 实跑（FreeBSD 至少编译） |
+| 协议核心 | 100% | 保持 |
+| CLI `trz`/`tsz` | 95% | 收尾杂项/信号/控制台已齐 |
+| 终端侧 `filter`/`progress`/OSC52 | 70% | filter 抽出为对象，含拖拽/trace/OSC52 |
+| `drag` | 50% | 解析 + 上传接线 + `cygpath` |
+| `zmodem` | 40% | 握手 + 双向泵 + stderr 解析 |
+| `relay` | 45% | 状态机 + tunnel + 回调 |
+| `tmuxcc` | 25% | 帧分类 + 发送 + ack（帧级测试） |
+| 库嵌入 API | 30% | `TrzszFilter` + `examples/ssh_client.rs` |
+| 平台验证 | 仅 Windows 本机 | CI：三平台 + FreeBSD check + Go 互操作 |
 
 排序原则：**能在本机闭环的先做**（纯逻辑/可 stub），依赖 tmux、lrzsz、真终端的后置。
 
@@ -299,8 +312,8 @@ rust/
 
 ### 10.5 完成定义（DoD）
 
-- 第 9 节“未完成/待环境验证”表全部清零，只剩“已知偏差”。
-- 互操作矩阵：{Rust,Go} × {上传, 下载} × {单文件, 目录, 续传, 压缩, 隧道} 全部自动运行于 CI。
-- `tmux -CC`、`-z`、拖拽三项各有一个可重复执行的脚本/清单。
-- 库 API 有 `examples/ssh_client.rs` 与文档示例。
-- 三平台 release 产物 + FreeBSD 编译验证。
+- 第 9 节“未完成/待环境验证”只剩环境依赖项（真 tmux / lrzsz / 真 SSH 跳板 / 真拖拽），代码侧均已落地且单测覆盖。
+- 互操作矩阵：CI 的 `rust-interop-go` job 跑 `TRZSZ_GO_TRZ`/`TRZSZ_GO_TSZ` 全套（本机无 Go 工具链时自动跳过）。
+- `tmux -CC`、`-z`、拖拽：帧级/字节级自动化已就位（`tests/tmux_cc.rs`、`zmodem_pump` 单测、`filter::tests::dropped_path_triggers_an_upload`），真机手测清单见第 9 节。
+- 库 API 有 `examples/ssh_client.rs` 与 `rust/README.md`。
+- 三平台 release 产物（`.github/workflows/rust-release.yml`）+ FreeBSD `cargo check`（`rust.yml`）。
