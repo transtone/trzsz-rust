@@ -287,17 +287,23 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
         return 1;
     };
 
-    // Relay mode (`-r`): no client behaviour, just forward and rewrite the
-    // handshake (Go `NewTrzszRelay`).
+    // Relay mode (`-r`): no client behaviour, just forward, rewrite the
+    // handshake and reset to standby after each transfer (Go `NewTrzszRelay`).
     if args.relay {
-        let pty_writer = Box::new(SharedWriter(Arc::clone(&writer)));
-        crate::relay::run_relay(
+        if args.tracelog {
+            crate::tracelog::global().arm();
+        }
+        let tmux_mode = match tmux_info.mode {
+            crate::tmux::TmuxMode::Normal => crate::relay::TmuxMode::Normal,
+            crate::tmux::TmuxMode::Control => crate::relay::TmuxMode::Control,
+            crate::tmux::TmuxMode::NoTmux => crate::relay::TmuxMode::NoTmux,
+        };
+        let relay = crate::relay::TrzszRelay::new(tmux_mode, tmux_info.pane_width);
+        relay.run(
             Box::new(std::io::stdin()),
             Box::new(std::io::stdout()),
-            pty_writer,
+            Box::new(SharedWriter(Arc::clone(&writer))),
             Box::new(reader),
-            crate::relay::TmuxMode::NoTmux,
-            0,
         );
         if has_terminal {
             spawn_resize_poller(pty.master_handle());
