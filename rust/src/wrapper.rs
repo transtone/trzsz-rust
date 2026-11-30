@@ -138,6 +138,10 @@ fn download_dir(config: &TrzszConfig) -> PathBuf {
     if let Some(dir) = &config.default_download_path {
         return PathBuf::from(crate::proto::source_file::resolve_home_dir(dir));
     }
+    // Go `chooseDownloadPath`: ask the user, then fall back to the cwd.
+    if let Some(dir) = crate::chooser::choose_download_dir() {
+        return PathBuf::from(dir);
+    }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
@@ -178,7 +182,11 @@ pub fn run_client(
     let upload = if trigger.mode == 'S' {
         None
     } else {
-        let paths = upload_paths(config);
+        let mut paths = upload_paths(config);
+        if paths.is_empty() {
+            // Go `chooseUploadPaths`: no configured list means ask the user.
+            paths = crate::chooser::choose_upload_paths(trigger.mode == 'D').unwrap_or_default();
+        }
         if paths.is_empty() {
             transfer.send_action(false, Some(&trigger.version), trigger.win_server)?;
             return Err(TrzszError::simple("No files specified to upload"));

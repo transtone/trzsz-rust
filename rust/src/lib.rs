@@ -1,6 +1,7 @@
 //! trzsz — a Rust port of trzsz-go.
 
 pub mod app;
+pub mod chooser;
 pub mod cli;
 pub mod config;
 pub mod console;

@@ -231,6 +231,13 @@ rust/
 8. **Ctrl-C 确认用字母键**（`y` 保留 / `d` 删除 / `n` 继续），Go 是三选项箭头菜单（`promptui.Select`）。语义一致，渲染不同。
 9. **trace log 写到临时目录**（`trzsz_<pid>_<nanos>.log`，Go 同用 `os.CreateTemp`），并在 16 MiB 截断（Go 不截断）。
 10. **relay 的 tmux normal 分支**没有单独的 tty 绕行 channel（Go `bypassTmuxChan`），与普通模式共用 stdout。
+11. **路径选择器换成外部命令**：Go 链 `zenity` 库（原生对话框）；Rust 走 `src/chooser.rs`——Linux `zenity`、macOS `osascript`、Windows PowerShell 对话框，`TRZSZ_DIALOG_CMD` 可覆盖。非交互环境（stdin 不是 TTY）直接跳过选择器，保持配置/cwd 回退。
+12. **Ctrl-C 用字母键而非箭头菜单**已记录在第 8 条；`OneTimeUpload` 的 10 s 超时现在返回结果通道（与 Go 同语义）。
+
+### 仍缺（另行评估）
+
+- **拖拽的 tmux -CC / Warp / 剪贴板去重**：`decodeTmuxInput`（`send -t %pane` 解码）、`uploadDragFiles` 的 tmux 分支、Warp 终端延迟启用、`clipboard.ReadAll()` 粘贴去重均未实现（`DragFilesInfo.tmux_*` 字段仍是空壳）。
+- 第 9 节“未完成 / 待环境验证”中的环境项（真 `tmux -CC`、lrzsz 实传、真 SSH 跳板、真拖拽、FreeBSD 编译验证）。
 
 ## 10. 覆盖率补齐计划（最后 20–25%）—— **已执行完毕，WP1–WP8 全部落地**
 
