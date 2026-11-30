@@ -17,9 +17,43 @@ pub struct DragFilesInfo {
     pub tmux_blocks: usize,
 }
 
-/// Port of Go `detectDragFiles`: paste markers, warp terminal prefixes and the
-/// platform specific path parsing. tmux control mode decoding comes with the
-/// relay.
+/// Clipboard text reader, injectable for tests (Go reads it with
+/// `clipboard.ReadAll` to tell a paste from a drop).
+type ClipboardReader = Box<dyn Fn() -> String + Send + Sync>;
+
+static CLIPBOARD_READER: std::sync::OnceLock<std::sync::Mutex<Option<ClipboardReader>>> =
+    std::sync::OnceLock::new();
+
+/// Test hook: override the clipboard contents.
+pub fn set_clipboard_reader(reader: ClipboardReader) {
+    let cell = CLIPBOARD_READER.get_or_init(|| std::sync::Mutex::new(None));
+    *cell.lock().expect("clipboard reader lock") = Some(reader);
+}
+
+/// Test hook: go back to reading the real clipboard.
+pub fn reset_clipboard_reader() {
+    let cell = CLIPBOARD_READER.get_or_init(|| std::sync::Mutex::new(None));
+    *cell.lock().expect("clipboard reader lock") = None;
+}
+
+fn clipboard_text() -> String {
+    let cell = CLIPBOARD_READER.get_or_init(|| std::sync::Mutex::new(None));
+    if let Some(reader) = cell.lock().expect("clipboard reader lock").as_ref() {
+        return reader();
+    }
+    // Touching the clipboard needs a window system; skip it when we are not on
+    // an interactive terminal (scripts, CI, the test harness).
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        return String::new();
+    }
+    arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.get_text())
+        .unwrap_or_default()
+}
+
+/// Port of Go `detectDragFiles`: tmux control mode decoding, paste markers,
+/// warp terminal prefixes, the clipboard check and the platform specific path
+/// parsing.
 ///
 /// The branch follows the real platform, exactly like Go's
 /// `isRunningOnWindows()`; `SetAffectedByWindows` only affects the protocol.
@@ -36,23 +70,70 @@ pub fn detect_drag_files_with(buf: &[u8], windows: bool) -> DragFilesInfo {
         return info;
     }
 
+    let raw_input = buf;
+    let mut real_input = buf.to_vec();
+    let mut owned: Option<Vec<u8>> = None;
+
+    // tmux -CC: the paste arrives as `send -t %N 0x2f ...` commands.
+    if buf[0] == b's'
+        && buf.len() > 15
+        && buf
+            .split(|&b| b == b'\r')
+            .any(|line| has_tmux_send_prefix(line, cfg!(target_os = "macos")))
+    {
+        let (decoded, pane) = crate::tmuxcc::decode_tmux_input(buf);
+        info.tmux_pane_id = pane;
+        if decoded.len() < 2 {
+            return info;
+        }
+        real_input = decoded.clone();
+        owned = Some(decoded);
+    }
+
+    let mut detected = DragFilesInfo::default();
+    let input: &[u8] = owned.as_deref().unwrap_or(buf);
+    let result = detect_on_input(input, windows, &mut detected);
+    if result.is_some() {
+        return detected;
+    }
+
+    // Go rejects a "drop" that is really a paste of the clipboard contents.
+    if (!detected.files.is_empty() || detected.prefix)
+        && clipboard_text() == String::from_utf8_lossy(&real_input)
+    {
+        detected.files.clear();
+        detected.prefix = false;
+    }
+    if !detected.files.is_empty() && !info.tmux_pane_id.is_empty() {
+        detected.tmux_blocks = raw_input
+            .iter()
+            .filter(|&&b| b == b';' || b == b'\r')
+            .count();
+    }
+    detected.tmux_pane_id = info.tmux_pane_id;
+    detected
+}
+
+/// Returns the early-return case (paste markers) so the caller skips the
+/// clipboard check, like Go's `return` inside that branch.
+fn detect_on_input(buf: &[u8], windows: bool, info: &mut DragFilesInfo) -> Option<()> {
     let mut buf = buf;
 
     if buf.len() > 5 && contains(buf, b"\x1b[20") {
         let filtered = replace_all(buf, b"\x1b[200~", b"");
         let filtered = replace_all(&filtered, b"\x1b[201~", b"");
         if filtered.is_empty() {
-            return info;
+            return Some(());
         }
-        parse_platform(&filtered, &mut info, windows);
-        return info;
+        parse_platform(&filtered, info, windows);
+        return Some(());
     }
 
     if buf[0] == b'\x10' {
         // for old warp terminal
         buf = &buf[1..];
         if buf.len() < 2 {
-            return info;
+            return Some(());
         }
     }
     if buf[0] == 0x1b && buf.len() > 4 && buf[1] == b'i' && buf[2] == 0x10 {
@@ -60,8 +141,64 @@ pub fn detect_drag_files_with(buf: &[u8], windows: bool) -> DragFilesInfo {
         buf = &buf[3..];
     }
 
-    parse_platform(buf, &mut info, windows);
-    info
+    parse_platform(buf, info, windows);
+    None
+}
+
+/// Port of Go `hasTmuxSendPrefix`: does this tmux control mode line look like a
+/// pasted path? Go only tries this on macOS, so `enabled` gates it.
+pub fn has_tmux_send_prefix(buf: &[u8], enabled: bool) -> bool {
+    if !enabled {
+        return false;
+    }
+    let mut i = 0;
+    let n = buf.len();
+    let matches = |needle: &[u8], i: &mut usize| {
+        if n - *i < needle.len() {
+            return false;
+        }
+        if &buf[*i..*i + needle.len()] != needle {
+            return false;
+        }
+        *i += needle.len();
+        true
+    };
+    let skip_num = |i: &mut usize| {
+        let start = *i;
+        while *i < n && buf[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        *i > start
+    };
+
+    // `send -lt %N /`
+    if matches(b"send -lt %", &mut i)
+        && skip_num(&mut i)
+        && matches(b" /", &mut i)
+        && !matches(b"\r", &mut i)
+    {
+        return true;
+    }
+
+    i = 0;
+    // `send -t %N 0x1b 0x5b; send -lt %N 200; send -t %N 0x7e; send -lt %N /`
+    if !matches(b"send -t %", &mut i) || !skip_num(&mut i) || !matches(b" 0x1b 0x5b; ", &mut i) {
+        return false;
+    }
+    if !matches(b"send -lt %", &mut i) || !skip_num(&mut i) || !matches(b" 200; ", &mut i) {
+        return false;
+    }
+    if !matches(b"send -t %", &mut i) || !skip_num(&mut i) || !matches(b" 0x7e; ", &mut i) {
+        return false;
+    }
+    if !matches(b"send -lt %", &mut i)
+        || !skip_num(&mut i)
+        || !matches(b" /", &mut i)
+        || matches(b"\r", &mut i)
+    {
+        return false;
+    }
+    true
 }
 
 fn parse_platform(buf: &[u8], info: &mut DragFilesInfo, windows: bool) {
@@ -379,6 +516,36 @@ mod tests {
         let info = detect_drag_files_with(input.as_bytes(), cfg!(windows));
         assert_eq!(info.files, vec![dir]);
         assert!(info.has_dir);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    /// Go `hasTmuxSendPrefix`: only macOS uses it, so `enabled` is explicit.
+    #[test]
+    fn tmux_send_prefix_is_recognised() {
+        assert!(has_tmux_send_prefix(b"send -lt %3 /", true));
+        assert!(has_tmux_send_prefix(
+            b"send -t %3 0x1b 0x5b; send -lt %3 200; send -t %3 0x7e; send -lt %3 /",
+            true
+        ));
+        assert!(!has_tmux_send_prefix(b"send -lt %3 /", false));
+        assert!(!has_tmux_send_prefix(b"send -lt %3 /\r", true));
+        assert!(!has_tmux_send_prefix(b"ls -la", true));
+    }
+
+    /// A drop that matches the clipboard is a paste, not a drag (Go compares
+    /// `clipboard.ReadAll()` with the raw input).
+    #[test]
+    fn clipboard_paste_is_not_a_drop() {
+        let file = temp_file("pasted.txt");
+        let input = format!("{}\r", file.to_string_lossy());
+        set_clipboard_reader(Box::new({
+            let input = input.clone();
+            move || input.clone()
+        }));
+        let info = detect_drag_files_with(input.as_bytes(), cfg!(windows));
+        reset_clipboard_reader();
+        assert!(info.files.is_empty(), "{info:?}");
+        assert!(!info.prefix);
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 

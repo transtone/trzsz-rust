@@ -609,7 +609,13 @@ impl TrzszFilter {
         let drag = drag.map(|state| Arc::new(Mutex::new(state)));
         let skip_command = Arc::clone(&self.skip_upload_command);
         let allowed_dirs = auto_upload_dirs(&self.config);
+        // Go `wrapInput`: the old Warp terminal must not see drag detection from
+        // the very first byte, or its block feature breaks.
+        let warp_delay = drag.is_some() && is_warp_terminal();
         std::thread::spawn(move || {
+            if warp_delay {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
             let mut buf = [0u8; 8192];
             loop {
                 if closing.lock().map(|closing| *closing).unwrap_or(true) {
@@ -681,6 +687,14 @@ pub(crate) fn drag_upload_command(base: &str, has_dir: bool) -> String {
     } else {
         base.to_string()
     }
+}
+
+/// Port of Go `isWarpTerminal` (macOS walks the process tree; the environment
+/// check is the portable stand-in).
+fn is_warp_terminal() -> bool {
+    std::env::var("TERM_PROGRAM")
+        .map(|program| program.eq_ignore_ascii_case("warpterminal"))
+        .unwrap_or(false)
 }
 
 /// Absolute allowlist from `.trzsz.conf` (`AllowedAutoUploadDirs`), used to gate
@@ -789,18 +803,34 @@ fn handle_drag_input(
                 }
                 return;
             }
-            let upload = format!("{}\r", drag_upload_command(&command, info.has_dir));
+            let command_line = drag_upload_command(&command, info.has_dir);
+            let upload = format!("{command_line}\r");
             let upload = crate::tracelog::write_log(upload.as_bytes(), "upload");
             if let Some(skip) = skip_command.as_ref()
                 && let Ok(mut slot) = skip.lock()
             {
                 // Go `skipUploadCommand` + `currentUploadCommand`: the server
                 // echoes the command, that echo must not reach the terminal.
-                *slot = Some(drag_upload_command(&command, info.has_dir));
+                *slot = Some(command_line.clone());
             }
+            // Go `uploadDragFiles`: inside `tmux -CC` everything travels as
+            // `send` commands, and the extra blocks need their acks.
+            let (interrupt, upload) = if info.tmux_pane_id.is_empty() {
+                (vec![0x03], upload.into_owned())
+            } else {
+                let pane = format!("%{}", info.tmux_pane_id.trim_start_matches('%'));
+                let keys = crate::tmuxcc::convert_to_hex_strings(command_line.as_bytes());
+                let mut upload = format!("send -t {pane} ");
+                upload.push_str(&String::from_utf8_lossy(&keys));
+                upload.push('\r');
+                (
+                    format!("send -t {pane} 0x3\r").into_bytes(),
+                    upload.into_bytes(),
+                )
+            };
             if let Ok(mut writer) = server_in.lock() {
                 // Ctrl-C first, so a running trz / tsz is cancelled.
-                let _ = writer.write_all(&[0x03]);
+                let _ = writer.write_all(&interrupt);
                 let _ = writer.flush();
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 let _ = writer.write_all(&upload);
