@@ -12,10 +12,14 @@ use crate::proto::error::TrzszError;
 /// Handle used by the resize poller.
 pub type MasterHandle = Arc<Mutex<Box<dyn MasterPty + Send>>>;
 
+/// Handle used to terminate the child from another thread (Go's
+/// `pty.Terminate` on SIGTERM).
+pub type KillHandle = Arc<Mutex<Box<dyn Child + Send + Sync>>>;
+
 /// A spawned command connected through a pseudo terminal.
 pub struct PtySession {
     master: MasterHandle,
-    child: Box<dyn Child + Send + Sync>,
+    child: KillHandle,
     reader: Option<Box<dyn Read + Send>>,
     writer: Option<Box<dyn Write + Send>>,
 }
@@ -51,10 +55,15 @@ impl PtySession {
 
         Ok(Self {
             master: Arc::new(Mutex::new(pair.master)),
-            child,
+            child: Arc::new(Mutex::new(child)),
             reader: Some(reader),
             writer: Some(writer),
         })
+    }
+
+    /// Port of Go `pty.Terminate`, callable from a signal handler.
+    pub fn kill_handle(&self) -> KillHandle {
+        Arc::clone(&self.child)
     }
 
     /// Hand out the pty output stream (single owner).
@@ -84,7 +93,9 @@ impl PtySession {
 
     /// Port of Go `pty.Wait`.
     pub fn wait(&mut self) -> i32 {
-        match self.child.wait() {
+        let child = Arc::clone(&self.child);
+        let mut child = child.lock().expect("pty child lock");
+        match child.wait() {
             Ok(status) => status.exit_code() as i32,
             Err(_) => -1,
         }
@@ -92,7 +103,10 @@ impl PtySession {
 
     /// Port of Go `pty.Terminate`.
     pub fn kill(&mut self) {
-        let _ = self.child.kill();
+        let child = Arc::clone(&self.child);
+        if let Ok(mut child) = child.lock() {
+            let _ = child.kill();
+        }
     }
 }
 

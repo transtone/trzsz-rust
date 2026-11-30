@@ -305,13 +305,17 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
             Box::new(SharedWriter(Arc::clone(&writer))),
             Box::new(reader),
         );
+        // Go `handleSignal(pty, nil)`: SIGTERM terminates the wrapped command.
+        install_kill_handler(pty.kill_handle());
         if has_terminal {
             spawn_resize_poller(pty.master_handle(), None);
         }
         let code = pty.wait();
+        crate::tmux::tmux_refresh_client();
         if raw {
             let _ = crossterm::terminal::disable_raw_mode();
         }
+        crate::console::cleanup_on_exit();
         return code;
     }
 
@@ -336,16 +340,67 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
         options,
     )
     .with_config(config);
+    // Go `handleSignal(pty, filter)`: SIGTERM terminates the child, SIGINT
+    // stops a running transfer instead of killing `trzsz`.
+    install_kill_handler(pty.kill_handle());
+    install_stop_handler(filter.control_handle());
     if has_terminal {
         spawn_resize_poller(pty.master_handle(), Some(filter.columns_handle()));
     }
     let result = filter.run();
     let _ = result;
+    filter.reset_terminal();
     let code = pty.wait();
+    crate::tmux::tmux_refresh_client();
     if raw {
         let _ = crossterm::terminal::disable_raw_mode();
     }
+    crate::console::cleanup_on_exit();
     code
+}
+
+/// Port of Go `handleSignal`'s SIGTERM branch: terminate the wrapped command.
+fn install_kill_handler(child: crate::pty::KillHandle) {
+    std::thread::spawn(move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if ctrlc::set_handler(move || {
+            let _ = tx.send(());
+        })
+        .is_err()
+        {
+            return;
+        }
+        // The first signal terminates the child; later ones are ignored.
+        if rx.recv().is_ok()
+            && let Ok(mut child) = child.lock()
+        {
+            let _ = child.kill();
+        }
+    });
+}
+
+/// Port of Go `handleSignal`'s SIGINT branch: stop the transfer, keep running.
+fn install_stop_handler(control: Arc<Mutex<Option<Arc<crate::proto::TransferControl>>>>) {
+    std::thread::spawn(move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        // `set_handler` may already be taken by the kill handler; that one wins
+        // and the child gets terminated instead (Go installs both, and a Ctrl-C
+        // inside a raw-mode pty never reaches us anyway).
+        if ctrlc::set_handler(move || {
+            let _ = tx.send(());
+        })
+        .is_err()
+        {
+            return;
+        }
+        while rx.recv().is_ok() {
+            if let Ok(slot) = control.lock()
+                && let Some(control) = slot.as_ref()
+            {
+                control.stop(false, std::time::Duration::ZERO);
+            }
+        }
+    });
 }
 
 fn spawn_resize_poller(

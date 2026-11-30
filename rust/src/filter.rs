@@ -33,8 +33,42 @@ pub struct FilterOptions {
     pub terminal_columns: u16,
 }
 
+/// Port of Go `isVT100End`.
+fn is_vt100_end(b: u8) -> bool {
+    b.is_ascii_alphabetic()
+}
+
+/// Port of Go `trimVT100`: drop `ESC [ ... <letter>` sequences.
+pub fn trim_vt100(buf: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(buf.len());
+    let mut skip = false;
+    for &b in buf {
+        if skip {
+            if is_vt100_end(b) {
+                skip = false;
+            }
+        } else if b == 0x1b {
+            skip = true;
+        } else {
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// Port of Go `isPathWithinDir`: is `abs_path` inside `abs_dir`?
+pub fn is_path_within_dir(abs_path: &std::path::Path, abs_dir: &std::path::Path) -> bool {
+    match abs_path.strip_prefix(abs_dir) {
+        Ok(rest) => rest.components().next().is_none_or(|_| true),
+        Err(_) => abs_path == abs_dir,
+    }
+}
+
 /// A writer shared between the input pump and the transfer thread.
 pub(crate) type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+
+/// Result channel of a one time upload (Go `oneTimeUploadResult`).
+pub type OneTimeResult = crossbeam_channel::Sender<Result<(), TrzszError>>;
 
 /// Port of Go `TrzszFilter`.
 pub struct TrzszFilter {
@@ -49,6 +83,11 @@ pub struct TrzszFilter {
     zmodem: Arc<Mutex<Option<Arc<crate::zmodem_pump::ZmodemSession>>>>,
     /// Paths queued for the next upload trigger (Go `OneTimeUpload`).
     pending_upload: Arc<Mutex<Option<Vec<String>>>>,
+    /// The upload command we just sent; its echo is swallowed (Go
+    /// `skipUploadCommand` + `currentUploadCommand`).
+    skip_upload_command: Arc<Mutex<Option<String>>>,
+    /// Result of a one time upload, reported once the transfer ends.
+    one_time_result: Arc<Mutex<Option<OneTimeResult>>>,
     /// Go `tunnelConnector`: opens the jump host's tunnel port.
     tunnel_connector: Option<crate::relay::TunnelConnector>,
     /// Go `redrawScreenFunc`, called when the terminal width changes.
@@ -85,6 +124,8 @@ impl TrzszFilter {
             active_control: Arc::new(Mutex::new(None)),
             zmodem: Arc::new(Mutex::new(None)),
             pending_upload: Arc::new(Mutex::new(None)),
+            skip_upload_command: Arc::new(Mutex::new(None)),
+            one_time_result: Arc::new(Mutex::new(None)),
             tunnel_connector: None,
             redraw_screen: None,
             columns,
@@ -210,15 +251,94 @@ impl TrzszFilter {
     }
 
     /// Go `UploadFiles`: queue paths for the next upload trigger.
-    pub fn upload_files(&self, paths: Vec<String>) {
+    pub fn upload_files(&self, paths: Vec<String>) -> Result<(), TrzszError> {
+        if paths.is_empty() {
+            return Err(TrzszError::simple("nothing to upload"));
+        }
+        for (idx, path) in paths.iter().enumerate() {
+            let meta =
+                std::fs::metadata(path).map_err(|e| TrzszError::simple(format!("{path}: {e}")))?;
+            let directory = meta.is_dir();
+            if idx == 0 {
+                crate::proto::source_file::check_paths_readable(
+                    std::slice::from_ref(path),
+                    directory,
+                )?;
+            } else if !meta.is_file() && !directory {
+                return Err(TrzszError::simple(format!(
+                    "{path}: not a file or directory"
+                )));
+            }
+        }
         if let Ok(mut slot) = self.pending_upload.lock() {
             *slot = Some(paths);
         }
+        Ok(())
     }
 
-    /// Go `OneTimeUpload`: upload once, then fall back to the configured paths.
-    pub fn one_time_upload(&self, paths: Vec<String>) {
-        self.upload_files(paths);
+    /// Go `OneTimeUpload`: upload once, and report when it did not start.
+    ///
+    /// Go waits 10 s and then fails the call if the server never asked for the
+    /// files; the returned channel gets that error at most once.
+    pub fn one_time_upload(
+        &self,
+        paths: Vec<String>,
+    ) -> Result<crossbeam_channel::Receiver<Result<(), TrzszError>>, TrzszError> {
+        self.upload_files(paths)?;
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if let Ok(mut slot) = self.one_time_result.lock() {
+            *slot = Some(tx.clone());
+        }
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            let _ = tx.try_send(Err(TrzszError::simple(
+                "the upload did not start, possibly because trzsz is not installed or trz is not found on the server",
+            )));
+        });
+        Ok(rx)
+    }
+
+    /// Port of Go `checkAutoUploadAllowed`: the `.trzsz.conf` allowlist decides
+    /// which paths a drop may upload.
+    pub fn check_auto_upload_allowed(&self, files: &[String]) -> Result<(), TrzszError> {
+        let Some(dirs) = self.config.allowed_auto_upload_dirs.as_deref() else {
+            return Err(TrzszError::simple(
+                "Auto upload is disabled: no allowed upload directories configured",
+            ));
+        };
+        let allowed: Vec<std::path::PathBuf> = dirs
+            .split(';')
+            .filter(|item| !item.trim().is_empty())
+            .map(|item| {
+                let resolved = crate::proto::source_file::resolve_home_dir(item.trim());
+                std::path::absolute(&resolved).unwrap_or_else(|_| resolved.into())
+            })
+            .collect();
+        if allowed.is_empty() {
+            return Err(TrzszError::simple(
+                "Auto upload is disabled: no allowed upload directories configured",
+            ));
+        }
+        for file in files {
+            let path = std::path::Path::new(file);
+            if !path.is_absolute() {
+                return Err(TrzszError::simple(format!(
+                    "File path must be absolute: {file}"
+                )));
+            }
+            let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+            if !allowed.iter().any(|dir| is_path_within_dir(&abs, dir)) {
+                return Err(TrzszError::simple(format!(
+                    "File is outside the allowed auto upload directories: {file}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The active transfer control, for signal handlers that must stop it.
+    pub fn control_handle(&self) -> Arc<Mutex<Option<Arc<TransferControl>>>> {
+        Arc::clone(&self.active_control)
     }
 
     /// Go `Close`: stop the loop.
@@ -291,6 +411,26 @@ impl TrzszFilter {
                     continue;
                 }
                 *self.zmodem.lock().expect("zmodem lock") = None;
+            }
+
+            // Go `skipUploadCommand`: the echoed upload command is replaced by
+            // one blank line instead of reaching the terminal.
+            let pending_skip = self
+                .skip_upload_command
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            if let Some(command) = pending_skip {
+                let echo = String::from_utf8_lossy(&trim_vt100(chunk))
+                    .trim_end_matches(['\r', '\n'])
+                    .to_string();
+                if echo.trim() == command {
+                    if let Ok(mut slot) = self.skip_upload_command.lock() {
+                        *slot = None;
+                    }
+                    write_client(&client_out, b"\r\n");
+                    continue;
+                }
             }
 
             let mut search = tail.clone();
@@ -413,6 +553,8 @@ impl TrzszFilter {
                 direction,
             ));
             *slot.lock().expect("zmodem lock") = Some(Arc::clone(&session));
+            // Go `hideCursor` while lrzsz owns the terminal.
+            write_client(&client_out, b"\x1b[?25l");
 
             let stderr_session = Arc::clone(&session);
             let stderr = process.stderr;
@@ -431,6 +573,8 @@ impl TrzszFilter {
 
             session.pump_client_output(process.stdout);
             *slot.lock().expect("zmodem lock") = None;
+            // Go shows the cursor again when the pump ends.
+            write_client(&client_out, b"\x1b[?25h");
         });
     }
 
@@ -462,7 +606,9 @@ impl TrzszFilter {
                 .unwrap_or_else(|| "trz".to_string()),
             buffer: Vec::new(),
         });
-        let mut drag = drag.map(|state| Arc::new(Mutex::new(state)));
+        let drag = drag.map(|state| Arc::new(Mutex::new(state)));
+        let skip_command = Arc::clone(&self.skip_upload_command);
+        let allowed_dirs = auto_upload_dirs(&self.config);
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             loop {
@@ -487,8 +633,14 @@ impl TrzszFilter {
                                 continue;
                             }
                         }
-                        if let Some(state) = drag.as_mut()
-                            && handle_drag_input(state, &server_in, chunk)
+                        if let Some(state) = drag.as_ref()
+                            && handle_drag_input(
+                                state,
+                                &server_in,
+                                Some(&skip_command),
+                                &allowed_dirs,
+                                chunk,
+                            )
                         {
                             continue;
                         }
@@ -531,14 +683,35 @@ pub(crate) fn drag_upload_command(base: &str, has_dir: bool) -> String {
     }
 }
 
+/// Absolute allowlist from `.trzsz.conf` (`AllowedAutoUploadDirs`), used to gate
+/// drag & drop uploads.
+fn auto_upload_dirs(config: &TrzszConfig) -> Vec<std::path::PathBuf> {
+    config
+        .allowed_auto_upload_dirs
+        .as_deref()
+        .map(|dirs| {
+            dirs.split(';')
+                .filter(|item| !item.trim().is_empty())
+                .map(|item| {
+                    let resolved = crate::proto::source_file::resolve_home_dir(item.trim());
+                    std::path::absolute(&resolved).unwrap_or_else(|_| resolved.into())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Handles one client input chunk with drag detection enabled.
 ///
 /// Returns `true` when the chunk was taken over (either buffered as a possible
 /// drop, or turned into an upload), mirroring Go's `sendInput` where dropped
-/// paths are never forwarded to the server.
+/// paths are never forwarded to the server. `allowed_dirs` is the Go
+/// `checkAutoUploadAllowed` allowlist; an empty list disables auto upload.
 fn handle_drag_input(
     state: &Arc<Mutex<DragState>>,
     server_in: &SharedWriter,
+    skip_command: Option<&Arc<Mutex<Option<String>>>>,
+    allowed_dirs: &[std::path::PathBuf],
     chunk: &[u8],
 ) -> bool {
     let (buffered, candidate) = {
@@ -565,6 +738,8 @@ fn handle_drag_input(
         // Go waits 300 ms for the rest of the paste / drop, then decides.
         let state = Arc::clone(state);
         let server_in = Arc::clone(server_in);
+        let skip_command = skip_command.cloned();
+        let allowed_dirs = allowed_dirs.to_vec();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
             let (buffer, command) = {
@@ -583,8 +758,46 @@ fn handle_drag_input(
                 }
                 return;
             }
+            // Go `checkAutoUploadAllowed`: a drop outside the allowlist is not
+            // uploaded and the paths are not typed into the server either.
+            let absolute = |file: &str| {
+                std::path::absolute(file).unwrap_or_else(|_| std::path::PathBuf::from(file))
+            };
+            let permitted = !allowed_dirs.is_empty()
+                && info.files.iter().all(|file| {
+                    let path = absolute(file);
+                    allowed_dirs
+                        .iter()
+                        .any(|dir| is_path_within_dir(&path, dir))
+                });
+            if !permitted {
+                let _ = crate::tracelog::write_log(
+                    format!(
+                        "auto upload rejected: {}",
+                        if allowed_dirs.is_empty() {
+                            "no allowed directories configured".to_string()
+                        } else {
+                            info.files.join(", ")
+                        }
+                    )
+                    .as_bytes(),
+                    "error",
+                );
+                if let Ok(mut writer) = server_in.lock() {
+                    let _ = writer.write_all(&buffer);
+                    let _ = writer.flush();
+                }
+                return;
+            }
             let upload = format!("{}\r", drag_upload_command(&command, info.has_dir));
             let upload = crate::tracelog::write_log(upload.as_bytes(), "upload");
+            if let Some(skip) = skip_command.as_ref()
+                && let Ok(mut slot) = skip.lock()
+            {
+                // Go `skipUploadCommand` + `currentUploadCommand`: the server
+                // echoes the command, that echo must not reach the terminal.
+                *slot = Some(drag_upload_command(&command, info.has_dir));
+            }
             if let Ok(mut writer) = server_in.lock() {
                 // Ctrl-C first, so a running trz / tsz is cancelled.
                 let _ = writer.write_all(&[0x03]);
@@ -758,13 +971,62 @@ mod tests {
     #[test]
     fn queued_upload_replaces_the_configured_path() {
         let filter = filter();
-        filter.upload_files(vec!["/tmp/a".to_string(), "/tmp/b".to_string()]);
+        // Real paths, since `upload_files` validates them like Go.
+        let dir = std::env::temp_dir();
+        let a = dir.join("trzsz-upload-a.txt");
+        let b = dir.join("trzsz-upload-b.txt");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let (a, b) = (
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned(),
+        );
+        filter
+            .upload_files(vec![a.clone(), b.clone()])
+            .expect("queue uploads");
         assert_eq!(
             filter.config_for_trigger().default_upload_path.as_deref(),
-            Some("/tmp/a;/tmp/b")
+            Some(format!("{a};{b}").as_str())
         );
         // Consumed once.
         assert!(filter.config_for_trigger().default_upload_path.is_none());
+        let _ = std::fs::remove_file(&a);
+        let _ = std::fs::remove_file(&b);
+    }
+
+    #[test]
+    fn auto_upload_allowlist_is_enforced() {
+        let mut filter = filter();
+        let dir = std::env::temp_dir();
+        let inside = dir.join("trzsz-allowed.txt");
+        std::fs::write(&inside, b"x").unwrap();
+
+        // Nothing configured: auto upload is disabled, like Go.
+        assert!(filter.check_auto_upload_allowed(&[]).is_err());
+
+        filter.set_allowed_auto_upload_dirs(dir.to_string_lossy().into_owned());
+        let inside = inside.to_string_lossy().into_owned();
+        filter
+            .check_auto_upload_allowed(std::slice::from_ref(&inside))
+            .expect("inside the allowlist");
+
+        let outside = std::path::Path::new(&inside)
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.join("escape.txt"))
+            .unwrap_or_else(|| std::path::PathBuf::from("/escape.txt"));
+        let err = filter
+            .check_auto_upload_allowed(&[outside.to_string_lossy().into_owned()])
+            .expect_err("outside the allowlist");
+        assert!(err.message().contains("outside the allowed"), "{err}");
+
+        // Relative paths are rejected outright.
+        assert!(
+            filter
+                .check_auto_upload_allowed(&["relative.txt".to_string()])
+                .is_err()
+        );
+        let _ = std::fs::remove_file(&inside);
     }
 
     #[test]
@@ -799,9 +1061,16 @@ mod tests {
             upload_command: "trz".to_string(),
             buffer: Vec::new(),
         }));
+        let allowed = vec![dir.clone()];
 
         let input = format!("{}\r", file.to_string_lossy());
-        assert!(handle_drag_input(&state, &server_in, input.as_bytes()));
+        assert!(handle_drag_input(
+            &state,
+            &server_in,
+            None,
+            &allowed,
+            input.as_bytes()
+        ));
         std::thread::sleep(std::time::Duration::from_millis(700));
 
         let written = written.lock().unwrap().clone();
@@ -838,7 +1107,7 @@ mod tests {
             upload_command: "trz".to_string(),
             buffer: Vec::new(),
         }));
-        assert!(!handle_drag_input(&state, &server_in, b"ls\r"));
+        assert!(!handle_drag_input(&state, &server_in, None, &[], b"ls\r"));
         assert!(written.lock().unwrap().is_empty());
     }
 
