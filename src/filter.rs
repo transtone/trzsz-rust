@@ -33,6 +33,13 @@ pub struct FilterOptions {
     pub terminal_columns: u16,
 }
 
+/// Debug tracing, enabled with `TRZSZ_DEBUG=1` (stderr only).
+pub(crate) fn debug_log(message: &str) {
+    if std::env::var_os("TRZSZ_DEBUG").is_some() {
+        eprintln!("[trzsz] {message}");
+    }
+}
+
 /// Port of Go `isVT100End`.
 fn is_vt100_end(b: u8) -> bool {
     b.is_ascii_alphabetic()
@@ -380,6 +387,10 @@ impl TrzszFilter {
                 Ok(n) => n,
             };
             let chunk = &buf[..n];
+            debug_log(&format!(
+                "pty-read {n}: {:?}",
+                String::from_utf8_lossy(&chunk[..chunk.len().min(90)])
+            ));
             if let Some(detector) = osc52.as_mut() {
                 detector.detect(chunk);
             }
@@ -397,6 +408,7 @@ impl TrzszFilter {
                         Err(TrzszError::simple("client transfer thread panicked"))
                     });
                     *self.active_control.lock().expect("control lock") = None;
+                    debug_log(&format!("worker done: {result:?}"));
                     if let Err(e) = result {
                         write_client(&client_out, format!("\r\ntrzsz: {e}\r\n").as_bytes());
                     }
@@ -438,6 +450,7 @@ impl TrzszFilter {
             if let Some(trigger) = parse_trigger(&search) {
                 let trigger_at = find_last(&search, TRIGGER).unwrap_or(search.len());
                 write_client(&client_out, &search[..trigger_at]);
+                debug_log("trigger detected");
                 tail.clear();
 
                 let config = self.config_for_trigger();
@@ -843,6 +856,7 @@ fn handle_drag_input(
 
 impl Write for SharedPtyWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        debug_log(&format!("pty-write {}", buf.len()));
         let mut writer = self.0.lock().expect("server writer lock");
         writer.write_all(buf)?;
         writer.flush()?;

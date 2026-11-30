@@ -118,7 +118,7 @@ src/
 | `relay.go` | 754 | `relay.rs` | tmux CC 转发 + 控制帧。高 |
 | `tmuxcc.go` | 431 | `tmuxcc.rs` | `%output` 帧、状态栏。高 |
 | `ctrlc.go` | 153 | `ctrlc.rs` | 中断时的 y/n 交互（readline+promptui → crossterm 事件循环）。中 |
-| `pty_{unix,windows}.go` | 413 | `pty/{unix,windows}.rs` | unix: `nix::pty`；Windows: ConPTY（`portable-pty` 覆盖）。高（Windows） |
+| `pty_{unix,windows}.go` | 413 | `pty/{unix,windows}.rs` | unix: `portable-pty`；Windows: `conpty` crate（与 Go 同设计）。已完成。 |
 | `utils_*.go` | 265 | `platform/*.rs` | 终端列数、VT 初始化、daemonize。中 |
 | `trz.go`/`tsz.go`/`trzsz.go` | 647 | `bin/*.rs` | `go-arg` → `clap`。低 |
 
@@ -194,7 +194,7 @@ src/
 | WP7 | 可嵌入 `TrzszFilter`（全套 `Set*`/`UploadFiles`/`Stop`/`Close`）、`examples/ssh_client.rs` | `filter.go`、`examples/ssh_client.go` |
 | WP8 | CI 三平台 `--all-targets` + Go 互操作 job + FreeBSD check、release 矩阵、`DEVELOPMENT.md` | `.github/workflows`、文档 |
 
-实测统计（2026-11）：**141 个测试**（138 通过 + 3 ignored，仅 Windows 下跳过 `cygpath` stub 与 pty e2e）、`10.7k 行`src/` + `2.1k 行`tests/`、release 二进制不变。
+实测统计（2026-11）：**161 个测试**（160 通过 + 1 ignored，仅 Windows 下跳过 `cygpath` stub）、`~11k 行`src/` + `2.4k 行`tests/`。
 
 ### 已用 Go 真机对拍的路径
 
@@ -213,7 +213,7 @@ src/
 | `tmux -CC` 实时链路（真实会话中的 `%output` 帧与 ack 往返） | 代码与帧级单测已就位（`tests/tmux_cc.rs`），本机只有 `rmux`，需要真 tmux 会话 |
 | `-z` 真机传输 | 泵与握手已移植并单测；需装 lrzsz（`TRZSZ_ZMODEM_SZ`/`_RZ` 可指定） |
 | `trzsz -r` 经真实跳板机的 tunnel | 状态机与 tunnel 已在回环上端到端测过，跳板机需真 SSH |
-| `trzsz <cmd>` 的 pty 端到端（`tests/wrapper_e2e.rs` 标 `#[ignore]`） | ConPTY 的读端在子进程退出后不 EOF（要等 master 被 drop，但 drop 后 `try_clone_reader` 的句柄仍不开），因此管道环境下 `filter.run()` 不返回；已试过“子进程 watcher + drop master”，不解决，已回退。需要换一个能主动关闭 reader 的实现（或换 `conpty` 封装）。 |
+| ~~`trzsz <cmd>` 的 pty 端到端~~ | **已解决**：Windows 改用 `conpty` 后端（与 Go 同一个 `UserExistsError/conpty` 设计的 Rust 版），子进程退出后 `PtyControl::close()` 主动释放 pseudoconsole，读端才会 EOF。`tests/wrapper_e2e.rs` 的上传/下载两条端到端已从 `#[ignore]` 转正并在 Windows 本地跑通。 |
 | 真实拖拽事件 | 代码路径用构造字节串 + stub 覆盖；真拖拽需手测 |
 | FreeBSD 编译验证 | 本机 rustup 镜像缺 `rust-std-x86_64-unknown-freebsd`，已在 CI job 中跑 |
 | Go 互操作实测 | 本机无 Go 工具链，CI 的 `rust-interop-go` job 负责 |
@@ -232,6 +232,8 @@ src/
 10. **relay 的 tmux normal 分支**没有单独的 tty 绕行 channel（Go `bypassTmuxChan`），与普通模式共用 stdout。
 11. **路径选择器换成外部命令**：Go 链 `zenity` 库（原生对话框）；Rust 走 `src/chooser.rs`——Linux `zenity`、macOS `osascript`、Windows PowerShell 对话框，`TRZSZ_DIALOG_CMD` 可覆盖。非交互环境（stdin 不是 TTY）直接跳过选择器，保持配置/cwd 回退。
 12. **Ctrl-C 用字母键而非箭头菜单**已记录在第 8 条；`OneTimeUpload` 的 10 s 超时现在返回结果通道（与 Go 同语义）。
+13. **Windows 的 pty 后端是 `conpty` crate**（Go 用 `github.com/UserExistsError/conpty`），Unix 仍用 `portable-pty`；两者统一在 `PtyControl`（resize / kill / wait / close）后面。`portable-pty` 的 ConPTY 读端在子进程退出后不 EOF，又无法主动关闭，所以换掉。
+14. **raw mode 在打印 trigger 之前开**（Go 是在下一行 `MakeRaw`）。否则控制台仍开 echo，会把客户端的 `#ACT:` 回显进协议流，握手卡死。已在本机 Windows 上复现并修复。
 
 ### 仍缺（另行评估）
 

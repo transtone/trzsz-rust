@@ -43,7 +43,8 @@ Options: `trzsz [-h] [-v] [-r] [-t] [-d] [-z] [-o] command line`, plus `trz` /
 |---|---|
 | Protocol core (transfer / pipeline / resume / archive / tunnel) | done, CLI-level end-to-end tested |
 | `trz` / `tsz` CLI, directory transfer, resume, tunnel, fork | done |
-| `trzsz` wrapper: pty, trigger detection, progress bar, OSC52 | done |
+| `trzsz` wrapper: pty, trigger detection, progress bar, OSC52 | done; pty end-to-end covered by `tests/wrapper_e2e.rs` on Windows and Linux/macOS CI |
+| Windows ConPTY backend | `conpty` (same design as Go's `UserExistsError/conpty`); exit codes, resize and shutdown tested |
 | Pause / resume and the Ctrl-C stop prompt | done |
 | Trace log (`-t`, in-band `<ENABLE_TRZSZ_TRACE_LOG>`) | done |
 | Drag & drop upload (`-d`), incl. the `cygpath` fallback | done |

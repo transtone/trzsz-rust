@@ -130,6 +130,28 @@ fn handle_server_signal(transfer: &Transfer) {
     });
 }
 
+/// Port of Go's `term.MakeRaw` guard in `trz.go` / `tsz.go`: the protocol needs
+/// raw bytes, so a console must not line-buffer or echo them.
+struct RawModeGuard {
+    enabled: bool,
+}
+
+impl RawModeGuard {
+    fn new() -> Self {
+        let enabled = std::io::IsTerminal::is_terminal(&std::io::stdin())
+            && crossterm::terminal::enable_raw_mode().is_ok();
+        Self { enabled }
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        if self.enabled {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+}
+
 /// Runs Go's `cleanupOnExit` when `main` returns.
 struct ExitGuard;
 
@@ -183,6 +205,11 @@ pub fn trz_main(mut args: TrzArgs) -> i32 {
     };
     let id = unique_id(cfg!(windows));
     let tunnel = Transfer::listen_for_tunnel();
+    // Raw mode goes on *before* the trigger is printed: the client answers the
+    // trigger immediately, and a console with echo still on would echo that
+    // answer back into our protocol stream. Go's `MakeRaw` runs one line later
+    // and gets away with it only through the junk tolerance of `recvCheck`.
+    let _raw = RawModeGuard::new();
     print_trigger(
         mode,
         id,
@@ -292,6 +319,8 @@ pub fn tsz_main(mut args: TszArgs) -> i32 {
 
     let id = unique_id(cfg!(windows));
     let tunnel = Transfer::listen_for_tunnel();
+    // See `trz_main`: raw mode before the trigger, so no echo leaks back in.
+    let _raw = RawModeGuard::new();
     print_trigger("S", id, tunnel.as_ref().map(|(_, port)| *port).unwrap_or(0));
 
     let mut transfer = Transfer::new(Box::new(std::io::stdout()));

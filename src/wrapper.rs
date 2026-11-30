@@ -314,12 +314,17 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
             Box::new(reader),
         );
         // Go `handleSignal(pty, nil)`: SIGTERM terminates the wrapped command.
-        install_kill_handler(pty.kill_handle());
+        install_kill_handler(pty.control());
         if has_terminal {
-            spawn_resize_poller(pty.master_handle(), None);
+            spawn_resize_poller(pty.control(), None);
         }
+        // Go's `pty.Wait` + `Close`: wait for the child, then release the pty so
+        // the pump's reader sees EOF (required on Windows).
         let code = pty.wait();
-        crate::tmux::tmux_refresh_client();
+        pty.control().close();
+        if tmux_info.mode != crate::tmux::TmuxMode::NoTmux {
+            crate::tmux::tmux_refresh_client();
+        }
         if raw {
             let _ = crossterm::terminal::disable_raw_mode();
         }
@@ -350,16 +355,26 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
     .with_config(config);
     // Go `handleSignal(pty, filter)`: SIGTERM terminates the child, SIGINT
     // stops a running transfer instead of killing `trzsz`.
-    install_kill_handler(pty.kill_handle());
+    let control = pty.control();
+    install_kill_handler(Arc::clone(&control));
     install_stop_handler(filter.control_handle());
     if has_terminal {
-        spawn_resize_poller(pty.master_handle(), Some(filter.columns_handle()));
+        spawn_resize_poller(Arc::clone(&control), Some(filter.columns_handle()));
     }
+    // A watcher waits for the child and then closes the pty, which is what ends
+    // the output pump (on Windows only the close produces EOF).
+    let exit_watcher = std::thread::spawn(move || {
+        let code = control.wait();
+        control.close();
+        code
+    });
     let result = filter.run();
     let _ = result;
     filter.reset_terminal();
-    let code = pty.wait();
-    crate::tmux::tmux_refresh_client();
+    let code = exit_watcher.join().unwrap_or(-1);
+    if tmux_info.mode != crate::tmux::TmuxMode::NoTmux {
+        crate::tmux::tmux_refresh_client();
+    }
     if raw {
         let _ = crossterm::terminal::disable_raw_mode();
     }
@@ -368,7 +383,7 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
 }
 
 /// Port of Go `handleSignal`'s SIGTERM branch: terminate the wrapped command.
-fn install_kill_handler(child: crate::pty::KillHandle) {
+fn install_kill_handler(control: Arc<dyn crate::pty::PtyControl>) {
     std::thread::spawn(move || {
         let (tx, rx) = std::sync::mpsc::channel();
         if ctrlc::set_handler(move || {
@@ -379,10 +394,8 @@ fn install_kill_handler(child: crate::pty::KillHandle) {
             return;
         }
         // The first signal terminates the child; later ones are ignored.
-        if rx.recv().is_ok()
-            && let Ok(mut child) = child.lock()
-        {
-            let _ = child.kill();
+        if rx.recv().is_ok() {
+            control.kill();
         }
     });
 }
@@ -412,7 +425,7 @@ fn install_stop_handler(control: Arc<Mutex<Option<Arc<crate::proto::TransferCont
 }
 
 fn spawn_resize_poller(
-    master: crate::pty::MasterHandle,
+    control: Arc<dyn crate::pty::PtyControl>,
     columns: Option<crate::progress::ColumnsHandle>,
 ) {
     std::thread::spawn(move || {
@@ -433,7 +446,7 @@ fn spawn_resize_poller(
                 if let Some((cols, rows)) = size {
                     // Go `pty.OnResize(filter.SetTerminalColumns)`.
                     publish(cols);
-                    crate::pty::resize(&master, cols, rows);
+                    control.resize(cols, rows);
                 }
             }
         }

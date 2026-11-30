@@ -87,9 +87,9 @@ fn run_wrapper(args: &[&str], cwd: &std::path::Path, env: &[(&str, String)]) -> 
     )
 }
 
-// Requires a real console: ConPTY asks the terminal for the cursor position and
-// stalls when nobody answers, which a piped test harness cannot provide.
-#[ignore = "needs a real terminal (ConPTY cursor query)"]
+// The pty backend now closes the pseudoconsole when the child exits, so the
+// wrapper terminates and the transfer completes without an interactive
+// terminal.
 #[test]
 fn wrapper_downloads_from_tsz_over_a_pty() {
     let src_dir = temp_dir("down-src");
@@ -116,7 +116,6 @@ fn wrapper_downloads_from_tsz_over_a_pty() {
     let _ = std::fs::remove_dir_all(&dst_dir);
 }
 
-#[ignore = "needs a real terminal (ConPTY cursor query)"]
 #[test]
 fn wrapper_uploads_to_trz_over_a_pty() {
     let src_dir = temp_dir("up-src");

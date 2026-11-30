@@ -67,7 +67,8 @@ fn main() -> std::io::Result<()> {
     .with_config(config);
 
     // A resize poller, like the CLI: `crossterm::terminal::size` on a timer.
-    let master = pty.master_handle();
+    let control = pty.control();
+    let resize_control = std::sync::Arc::clone(&control);
     std::thread::spawn(move || {
         let mut last = crossterm::terminal::size().ok();
         loop {
@@ -76,17 +77,24 @@ fn main() -> std::io::Result<()> {
             if size.is_some() && size != last {
                 last = size;
                 if let Some((cols, rows)) = size {
-                    trzsz::pty::resize(&master, cols, rows);
+                    trzsz::pty::resize(&resize_control, cols, rows);
                 }
             }
         }
+    });
+
+    // Wait for the child, then release the pty so the pump sees EOF.
+    let exit_watcher = std::thread::spawn(move || {
+        let code = control.wait();
+        control.close();
+        code
     });
 
     let result = filter.run();
     if raw {
         let _ = crossterm::terminal::disable_raw_mode();
     }
-    let code = pty.wait();
+    let code = exit_watcher.join().unwrap_or(-1);
 
     if let Err(e) = result {
         let mut out = std::io::stdout();
