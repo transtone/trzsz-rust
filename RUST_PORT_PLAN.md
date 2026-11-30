@@ -216,3 +216,91 @@ rust/
 5. **拖拽的 Cygwin 路径兜底**（Go 调 `cygpath`）未实现，只做 MSYS `/c/...` 转换。
 6. **`fork` 父进程未把 stdin 切 raw**（Go 转发时 `MakeRaw`），交互式首行输入可能有行缓冲差异。
 7. 语言标签 `lang` 发送 `"rs"` 而非 `"go"`（对端忽略此字段）。
+
+## 10. 覆盖率补齐计划（最后 20–25%）
+
+### 10.1 现状与目标
+
+| 区域 | 现在 | 目标 |
+|---|---|---|
+| 协议核心（transfer/pipeline/append/archive/buffer/escape/编码） | 100% | 保持 |
+| CLI `trz`/`tsz` | 95% | 100% |
+| 终端侧 `filter`/`progress`/OSC52 | 70% | 100% |
+| `drag` | 50% | 100% |
+| `zmodem` | 40% | 100% |
+| `relay` | 45% | 100% |
+| `tmuxcc` | 25% | 100% |
+| 库嵌入 API | 30% | 100%（`examples/ssh_client.rs` 能编译并跑） |
+| 平台验证 | 仅 Windows 实跑 | Windows + Linux + macOS 实跑（FreeBSD 至少编译） |
+
+排序原则：**能在本机闭环的先做**（纯逻辑/可 stub），依赖 tmux、lrzsz、真终端的后置。
+
+### 10.2 工作包
+
+#### WP1 收尾杂项（1.5 人日，本机可测）
+- `--tracelog`：`-t` 时把收/发缓冲区落到 `~/.trzsz.log`（Go `traceLogger.writeTraceLog` 的 `tosvr/rcvbuf/rcvout/...` 标签）。落盘策略：按会话追加，限长轮转。
+- 信号处理：`handleServerSignal`（SIGINT/SIGTERM → `stop_transferring_files(false)`），`ctrlc` 之外的 `cleanupOnExit`。
+- Windows 控制台助手：`setupVirtualTerminal`、`setupConsoleOutput`、`getTerminalColumns`（Windows 用 `windows-sys`）。
+- 验收：`-t` 生成的日志包含全部收发方向标签；`cargo test` 新增 2–3 个用例（日志标签、限长）；Windows 上 `trz -t` 实际传输一次。
+
+#### WP2 暂停/恢复 + Ctrl-C 交互（1.5 人日，本机可测）
+- 参考 `transfer.go` `pauseTransferringFiles`/`resumeTransferringFiles` + `pipeline.go` `checkStopAndPause` 与 `recvCheckV2` 的暂停分支（协议已有 `=`, 与 `#SUCC` 暂停 ack 语义）。
+- `ctrlc.go`（153 行）：传输中按 Ctrl-C 弹出 y/n 确认（`readline`+`promptui` → crossterm 事件循环 + 自写 prompt），确认后 `stop_and_delete`。
+- 验收：两个进程内 Transfer 互传中断点注入暂停 → 恢复；Ctrl-C 选择 n 继续、选择 y 删除已收文件；新增 3–4 个用例（现有的 `set_pause` 钩子已就位）。
+
+#### WP3 拖拽上传接线（1.5 人日，Windows 可测）
+- `wrapper.rs` 输入泵接入 `drag::detect_drag_files`（仅 `-d` 时）→ 命中后替换输入并发起上传（`uploadDragFiles`）；tmux `send` 前缀检测（`hasTmuxSendPrefix`，macOS 专用）。
+- `cygpath` 兜底：`TRZSZ_CYGPATH` 覆盖 + 一次 `cygpath -w` 转换（用 stub 测）。
+- 验收：用 stub `cygpath` 与构造的拖拽字节串验证路径转换与上传触发；真实拖拽作为手测清单项。
+
+#### WP4 `-z` 双向泵（2 人日，需 lrzsz）
+- 移植 `handleZmodemStream`/`handleServerOutput`/`handleZmodemStderr`/`ensureOverAndOut`/`ensureClientExit`（zmodem.go 剩余 ~300 行）：远端字节 → 子进程 stdin；子进程 stdout → pty；stderr 解析 `Receiving:/Sending:/skipped` 与错误；`OO\x08\x08` 收尾；取消序列（`\x18`×5 / ×10）中断。
+- 依赖：容器里 `apt install lrzsz` 或 CI brew/choco。
+- 验收：`trzsz -z bash` 下远端 `sz`→本地 `rz`、远端 `rz`←本地 `sz` 各一次；大文件与已存在文件（`-E`）各一次。
+
+#### WP5 tmux 普通模式 + tmux CC 接线（2.5 人日，需 tmux）
+- `checkTmux()`（`tmux display-message -p` 三字段）、`tmuxRefreshClient`、`setTmuxStatusInterval`（退出时恢复）。
+- `tmuxcc` 接线：`tmuxccWriteAll`（用已完成的 `split_send_keys`/`format_send_keys`）、`%begin/%end` ack 匹配（`is_ack_for_transfer`）、`handleTmuxOutput` 的 `%output` 帧拆包 → `buffer.add_buffer`、`tmuxccClientCommand`/`handleClientInput`（含 prompt pipe）。
+- 进度条 `tmux_prefix` 已在 WP4 前完成，这里只接 `TmuxPaneColumns`。
+- 验收：`tmux -CC` 会话内 `tsz`/`trz` 各一次传输 + 进度条不被 tmux 打断；`tests/tmux_cc.sh` 脚本化。
+
+#### WP6 relay 补全（2 人日，需 tmux + 隧道）
+- `tunnelRelay`（relay.go:150-230）双向中继、`listenForTunnel`/`acceptOnTunnel` 的 relay 版、`resetToStandby`（`#EXIT`/`#FAIL`/Ctrl-C/`tunnel` 关闭回到 standby）、`SetTransferStateCallback`。
+- tmux 分支：relay 内的 `tmuxPrefix` 输出编码与 pane 宽度处理。
+- 验收：`trzsz -r` 包一层 `ssh`（或本地 `bash`）后，连续多次传输不残留状态；`tunnel` 模式下 relay 仍能转发。
+
+#### WP7 库嵌入 API（1.5 人日，本机可测）
+- 对象式 `TrzszFilter`（`new(client_in, client_out, server_in, server_out, options)` + 全部 `Set*`：`SetTerminalColumns`、`SetTunnelConnector`、`SetAllowedAutoUploadDirs`、`SetDefaultUploadPath`、`SetDefaultDownloadPath`、`SetDragFileUploadCommand`、`SetProgressColorPair`、`SetRedrawScreenFunc`、`SetTransferStateCallback`、`StopTransferringFiles`、`UploadFiles`、`OneTimeUpload`、`IsTransferringFiles`、`Close`）。
+- `examples/ssh_client.rs`：对应 Go `examples/ssh_client.go`，能编译并跑通一次传输。
+- 验收：`cargo run --example ssh_client` 完成上传/下载；API 文档注释齐全。
+
+#### WP8 平台矩阵与打包（2 人日，需 CI/多机）
+- CI：Linux/macOS/Windows 三平台跑 `cargo test` + Go 互操作（下载 Go 二进制缓存）；`make test`-等价的 `cargo test --all-targets`。
+- 交叉构建：`.goreleaser.yaml` 的目标矩阵对齐（`cargo-dist` 或 `cargo-zigbuild`），FreeBSD 至少编译通过。
+- 文档：`rust/README.md` + 主 README 安装段，`-z`/relay 的已知限制。
+- 验收：release 产物三平台可跑 `--version`；Linux 真机跑一次互操作矩阵。
+
+### 10.3 时间线（顺序执行）
+
+| 批次 | 工作包 | 人日 | 可闭环 |
+|---|---|---|---|
+| 第 1 批 | WP1、WP2、WP7 | 4.5 | 本机 |
+| 第 2 批 | WP3 | 1.5 | 本机（stub）/手测 |
+| 第 3 批 | WP4、WP5、WP6 | 6.5 | 需 lrzsz / tmux |
+| 第 4 批 | WP8 | 2 | 需 CI |
+| 合计 | | **14.5** | 另加 3–5 人日环境验收 |
+
+### 10.4 环境准备清单（阻塞项）
+
+1. **lrzsz**：`apt install lrzsz` / `brew install lrzsz` / Windows 用 WSL 或 cygwin 版 `sz`/`rz`（可用 `TRZSZ_ZMODEM_SZ/_RZ` 指向）。
+2. **tmux ≥ 3.2**：`tmux -CC` 需要；relay 用例还需一个 SSH 可达的跳板（或本地 `bash` 冒充）。
+3. **真终端**：`trzsz <cmd>` 的 pty e2e，CI 里用 `script`/`expect` 或自建 pty harness（Linux runner 可用 `setsid` + `script -q`）。
+4. **macOS/FreeBSD**：macOS 用 GitHub Actions，FreeBSD 用交叉编译验证。
+
+### 10.5 完成定义（DoD）
+
+- 第 9 节“未完成/待环境验证”表全部清零，只剩“已知偏差”。
+- 互操作矩阵：{Rust,Go} × {上传, 下载} × {单文件, 目录, 续传, 压缩, 隧道} 全部自动运行于 CI。
+- `tmux -CC`、`-z`、拖拽三项各有一个可重复执行的脚本/清单。
+- 库 API 有 `examples/ssh_client.rs` 与文档示例。
+- 三平台 release 产物 + FreeBSD 编译验证。
