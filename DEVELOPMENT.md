@@ -75,6 +75,32 @@ filter.run()?;
 See `examples/ssh_client.rs` for a full client (it drives the system `ssh`
 binary in a pty, so no ssh crate is needed).
 
+## Release
+
+Push a tag and GitHub Actions packages every platform and attaches the archives
+to the release:
+
+```bash
+git tag v1.2.0
+git push origin v1.2.0
+```
+
+`.github/workflows/rust-release.yml` builds and uploads (one archive per target):
+
+| Platform | Targets |
+|---|---|
+| Linux | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` (musl = static) |
+| macOS | `x86_64-apple-darwin`, `aarch64-apple-darwin` |
+| Windows | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `i686-pc-windows-msvc` |
+| FreeBSD | `x86_64-unknown-freebsd` |
+
+Each archive (`trzsz-<tag>-<target>.tar.gz` / `.zip`) contains `trz`, `tsz`,
+`trzsz`, `LICENSE`, `README.md`, `README.cn.md` and `DEVELOPMENT.md`; the
+workflow runs `--version` on the packaged binaries before uploading, and warns
+when the tag does not match the version in `Cargo.toml`.
+Cross builds (aarch64, musl, FreeBSD) go through `cross`, so they run on
+`ubuntu-latest` with Docker.
+
 ## Tests
 
 ```bash
