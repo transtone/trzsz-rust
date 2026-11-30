@@ -142,9 +142,11 @@ NoEqualsSign
 
     #[test]
     fn first_value_wins_and_invalid_paths_warn() {
+        // Both candidates must be invalid on every platform, otherwise `/tmp`
+        // would be accepted on Unix and the test would assert the wrong thing.
         let text = "\
 DefaultDownloadPath = /does/not/exist
-DefaultDownloadPath = /tmp
+DefaultDownloadPath = /also/not/here
 ZmodemAutoRename = maybe
 ";
         let (config, warnings) = parse_trzsz_config(text);
@@ -155,6 +157,20 @@ ZmodemAutoRename = maybe
         assert!(
             warnings.iter().any(|w| w.contains("ZmodemAutoRename")),
             "warnings: {warnings:?}"
+        );
+    }
+
+    /// The first valid value wins, whichever platform the suite runs on.
+    #[test]
+    fn first_valid_value_wins() {
+        let dir = std::env::temp_dir().to_string_lossy().replace('\\', "/");
+        let text = format!("DefaultDownloadPath = {dir}\nDefaultDownloadPath = /also/not/here\n");
+        let (config, warnings) = parse_trzsz_config(&text);
+        assert_eq!(config.default_download_path.as_deref(), Some(dir.as_str()));
+        // Duplicate keys are ignored silently once a value is accepted.
+        assert!(
+            config.default_download_path.as_deref() != Some("/also/not/here"),
+            "the second value must not replace the first: {warnings:?}"
         );
     }
 }

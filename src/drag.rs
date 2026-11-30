@@ -215,7 +215,7 @@ fn detect_drag_files_on_unix(buf: &[u8], info: &mut DragFilesInfo) {
     let Ok(text) = std::str::from_utf8(buf) else {
         return;
     };
-    let Some(paths) = shlex::split(text) else {
+    let Some(paths) = unix_tokens(text) else {
         info.files.clear();
         return;
     };
@@ -234,6 +234,21 @@ fn detect_drag_files_on_unix(buf: &[u8], info: &mut DragFilesInfo) {
         }
         info.prefix = true;
     }
+}
+
+/// Shell-split the dropped paths the way Go's `shlex.Split` does: `\r` and `\n`
+/// are word separators (the `shlex` crate only treats spaces/tabs/newlines as
+/// such, which used to leave a trailing `\r` on the path and reject the drop).
+fn unix_tokens(text: &str) -> Option<Vec<String>> {
+    let normalized = text.replace(['\r', '\n'], " ");
+    let paths = shlex::split(&normalized)?;
+    Some(
+        paths
+            .into_iter()
+            .map(|path| path.trim().to_string())
+            .filter(|path| !path.is_empty())
+            .collect(),
+    )
 }
 
 /// Port of Go `isDirPrefix`.
@@ -547,6 +562,25 @@ mod tests {
         assert!(info.files.is_empty(), "{info:?}");
         assert!(!info.prefix);
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    /// Go's `shlex.Split` treats `\r` as a separator; the crate does not, so a
+    /// dropped path used to keep its trailing `\r` and fail the metadata check.
+    #[test]
+    fn unix_tokens_drop_carriage_returns() {
+        assert_eq!(
+            unix_tokens("/tmp/dropped.txt\r\n"),
+            Some(vec!["/tmp/dropped.txt".to_string()])
+        );
+        assert_eq!(
+            unix_tokens("/tmp/a.txt\r/tmp/b.txt\r"),
+            Some(vec!["/tmp/a.txt".to_string(), "/tmp/b.txt".to_string()])
+        );
+        // Quoted paths keep their spaces.
+        assert_eq!(
+            unix_tokens("'/tmp/with space.txt'\r"),
+            Some(vec!["/tmp/with space.txt".to_string()])
+        );
     }
 
     #[test]
