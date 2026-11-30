@@ -6,6 +6,7 @@
 pub mod append;
 pub mod archive;
 pub mod buffer;
+pub mod control;
 pub mod encoding;
 pub mod error;
 pub mod escape;
@@ -17,6 +18,7 @@ pub mod version;
 pub use append::{PrefixHash, PrefixHashAck};
 pub use archive::{ArchiveReader, RecvTarget, SendSource, archive_source_files};
 pub use buffer::{TimeoutHandle, TrzszBuffer};
+pub use control::{StopChoice, TransferControl};
 pub use encoding::{decode_string, encode_bytes, encode_string, write_all};
 pub use error::TrzszError;
 pub use escape::{

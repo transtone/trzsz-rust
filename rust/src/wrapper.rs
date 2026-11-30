@@ -13,6 +13,7 @@ use std::time::Duration;
 use crate::cli::TrzszArgs;
 use crate::config::{TrzszConfig, read_trzsz_config};
 use crate::progress::TextProgressBar;
+use crate::proto::TransferControl;
 use crate::proto::error::TrzszError;
 use crate::proto::source_file::{check_paths_readable, format_saved_files};
 use crate::proto::transfer::Transfer;
@@ -113,6 +114,12 @@ fn upload_paths(config: &TrzszConfig) -> Vec<String> {
         Some(path) => vec![crate::proto::source_file::resolve_home_dir(path)],
         None => Vec::new(),
     }
+}
+
+/// Go `trigger.version.compare(&trzszVersion{1, 1, 3}) > 0`: newer servers ask
+/// before stopping, older ones stop immediately.
+fn should_ask_before_stop(version: &TrzszVersion) -> bool {
+    version.compare(&TrzszVersion::new(1, 1, 3)) == std::cmp::Ordering::Greater
 }
 
 /// One client-side transfer (Go `TrzszFilter.downloadFiles` / `uploadFiles`).
@@ -240,7 +247,11 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
         return code;
     }
 
-    spawn_stdin_pump(Arc::clone(&writer));
+    // Set while a transfer is running: the pty output and client input are
+    // protocol traffic (and the Ctrl-C prompt) then.
+    let active: Arc<Mutex<Option<crossbeam_channel::Sender<Vec<u8>>>>> = Arc::new(Mutex::new(None));
+    let active_control: Arc<Mutex<Option<Arc<TransferControl>>>> = Arc::new(Mutex::new(None));
+    spawn_stdin_pump(Arc::clone(&writer), Arc::clone(&active_control));
     if has_terminal {
         spawn_resize_poller(pty.master_handle());
     }
@@ -250,8 +261,6 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
     let mut tail: Vec<u8> = Vec::new();
     // Go `options.EnableOSC52`: pull OSC52 sequences out of the output.
     let mut osc52 = args.osc52.then(crate::osc52::Osc52Detector::new);
-    // Set while a transfer is running: the pty output is protocol traffic then.
-    let active: Arc<Mutex<Option<crossbeam_channel::Sender<Vec<u8>>>>> = Arc::new(Mutex::new(None));
     let mut worker: Option<std::thread::JoinHandle<Result<String, TrzszError>>> = None;
 
     loop {
@@ -276,6 +285,7 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
                     .join()
                     .unwrap_or_else(|_| Err(TrzszError::simple("client transfer thread panicked")));
                 *active.lock().expect("active lock") = None;
+                *active_control.lock().expect("control lock") = None;
                 if let Err(e) = result {
                     let _ = stdout.write_all(format!("\r\ntrzsz: {e}\r\n").as_bytes());
                     let _ = stdout.flush();
@@ -293,6 +303,10 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
             tail.clear();
 
             let mut transfer = Transfer::new(Box::new(SharedWriter(Arc::clone(&writer))));
+            transfer.prompt_ask_stop = should_ask_before_stop(&trigger.version);
+            let control = transfer.control();
+            control.set_prompt_output(Box::new(std::io::stdout()));
+            *active_control.lock().expect("control lock") = Some(control);
             *active.lock().expect("active lock") = Some(transfer.buffer_sender());
             let client_config = config.clone();
             worker = Some(std::thread::spawn(move || {
@@ -322,7 +336,10 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
     code
 }
 
-fn spawn_stdin_pump(writer: Arc<Mutex<Box<dyn Write + Send>>>) {
+fn spawn_stdin_pump(
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    active_control: Arc<Mutex<Option<Arc<TransferControl>>>>,
+) {
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin();
         let mut buf = [0u8; 8192];
@@ -330,6 +347,11 @@ fn spawn_stdin_pump(writer: Arc<Mutex<Box<dyn Write + Send>>>) {
             match stdin.read(&mut buf) {
                 Ok(0) | Err(_) => return,
                 Ok(n) => {
+                    // Go `filter.handleClientInput` while a transfer is active.
+                    if let Some(control) = active_control.lock().expect("control lock").clone() {
+                        control.handle_client_input(&buf[..n]);
+                        continue;
+                    }
                     let buf = crate::tracelog::write_log(&buf[..n], "stdin");
                     let mut writer = writer.lock().expect("pty writer lock");
                     if writer.write_all(&buf).is_err() {

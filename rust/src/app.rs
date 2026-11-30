@@ -125,7 +125,7 @@ fn handle_server_signal(transfer: &Transfer) {
             return;
         }
         if rx.recv().is_ok() {
-            handle.stop(false);
+            handle.stop(false, std::time::Duration::ZERO);
         }
     });
 }
