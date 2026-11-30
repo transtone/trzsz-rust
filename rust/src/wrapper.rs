@@ -306,7 +306,7 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
             Box::new(reader),
         );
         if has_terminal {
-            spawn_resize_poller(pty.master_handle());
+            spawn_resize_poller(pty.master_handle(), None);
         }
         let code = pty.wait();
         if raw {
@@ -337,7 +337,7 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
     )
     .with_config(config);
     if has_terminal {
-        spawn_resize_poller(pty.master_handle());
+        spawn_resize_poller(pty.master_handle(), Some(filter.columns_handle()));
     }
     let result = filter.run();
     let _ = result;
@@ -348,15 +348,28 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
     code
 }
 
-fn spawn_resize_poller(master: crate::pty::MasterHandle) {
+fn spawn_resize_poller(
+    master: crate::pty::MasterHandle,
+    columns: Option<crate::progress::ColumnsHandle>,
+) {
     std::thread::spawn(move || {
         let mut last = crossterm::terminal::size().ok();
+        let publish = |cols: u16| {
+            if let Some(handle) = columns.as_ref() {
+                handle.store(i32::from(cols), std::sync::atomic::Ordering::SeqCst);
+            }
+        };
+        if let Some((cols, _rows)) = last {
+            publish(cols);
+        }
         loop {
             std::thread::sleep(Duration::from_millis(200));
             let size = crossterm::terminal::size().ok();
             if size.is_some() && size != last {
                 last = size;
                 if let Some((cols, rows)) = size {
+                    // Go `pty.OnResize(filter.SetTerminalColumns)`.
+                    publish(cols);
                     crate::pty::resize(&master, cols, rows);
                 }
             }

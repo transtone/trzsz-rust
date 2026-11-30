@@ -230,6 +230,8 @@ pub struct Transfer {
     pub(crate) tunnel_rx: Option<crossbeam_channel::Receiver<std::net::TcpStream>>,
     pub(crate) tunnel_stream: Option<std::net::TcpStream>,
     pub(crate) progress: Option<Box<dyn Progress>>,
+    /// Live terminal width shared with the progress bar (set by the filter).
+    pub(crate) progress_columns: Option<crate::progress::ColumnsHandle>,
     /// tmux control mode pane (`%3`); empty outside `tmux -CC`.
     pub(crate) tmux_pane_id: String,
     pub(crate) tmux_output_buf: std::sync::Mutex<Vec<u8>>,
@@ -260,6 +262,7 @@ impl Transfer {
             tunnel_rx: None,
             tunnel_stream: None,
             progress: None,
+            progress_columns: None,
             tmux_pane_id: String::new(),
             tmux_output_buf: std::sync::Mutex::new(Vec::new()),
             tmux_begin_buf: std::sync::Mutex::new(None),
@@ -417,6 +420,22 @@ impl Transfer {
     /// Install the progress renderer (Go passes a `progressCallback` around).
     pub fn set_progress(&mut self, progress: Box<dyn Progress>) {
         self.progress = Some(progress);
+        self.apply_progress_columns_handle();
+    }
+
+    /// Share the terminal width with whatever progress bar is installed, so a
+    /// resize is picked up on the next repaint.
+    pub fn set_progress_columns_handle(&mut self, handle: crate::progress::ColumnsHandle) {
+        self.progress_columns = Some(handle);
+        self.apply_progress_columns_handle();
+    }
+
+    fn apply_progress_columns_handle(&mut self) {
+        if let (Some(progress), Some(handle)) =
+            (self.progress.as_mut(), self.progress_columns.clone())
+        {
+            progress.attach_columns_handle(handle);
+        }
     }
 
     pub fn clear_progress(&mut self) {
@@ -1516,6 +1535,7 @@ pub trait Progress: Send {
     fn set_pre_size(&mut self, _size: i64) {}
     fn set_pause(&mut self, _pausing: bool) {}
     fn set_terminal_columns(&mut self, _columns: i32) {}
+    fn attach_columns_handle(&mut self, _handle: crate::progress::ColumnsHandle) {}
 }
 
 impl Transfer {

@@ -37,6 +37,11 @@ pub fn reset_time_now_func() {
     *cell.lock().expect("time lock") = Box::new(SystemTime::now);
 }
 
+/// Live terminal width shared by the filter (which owns the resize poller) and
+/// a running progress bar, so a resize is picked up on the next repaint
+/// without any global state.
+pub type ColumnsHandle = std::sync::Arc<AtomicI32>;
+
 /// Port of Go `getEllipsisString`: truncate to `max` display columns.
 pub fn get_ellipsis_string(text: &str, max: usize) -> (String, usize) {
     let limit = max.saturating_sub(3);
@@ -177,6 +182,7 @@ pub struct TextProgressBar {
     first_write: bool,
     recent_speed: RecentSpeed,
     pausing: AtomicBool,
+    live_columns: Option<ColumnsHandle>,
     #[allow(dead_code)] // used once tmux control mode lands (P4)
     tmux_prefix: String,
     color_a: Option<(u8, u8, u8)>,
@@ -219,6 +225,7 @@ impl TextProgressBar {
             first_write: true,
             recent_speed: RecentSpeed::default(),
             pausing: AtomicBool::new(false),
+            live_columns: None,
             tmux_prefix: tmux_prefix.to_string(),
             color_a,
             color_b,
@@ -226,7 +233,32 @@ impl TextProgressBar {
     }
 
     fn columns(&self) -> i32 {
-        self.columns.load(Ordering::SeqCst)
+        // A live resize wins over the width captured at construction, so the bar
+        // follows the window like Go's `progress.setTerminalColumns`. The tmux
+        // pane width still pins the layout when the server reports one.
+        if self.tmux_pane_columns.load(Ordering::SeqCst) > 1 {
+            return self.columns.load(Ordering::SeqCst);
+        }
+        let live = self
+            .live_columns
+            .as_ref()
+            .map(|handle| handle.load(Ordering::SeqCst))
+            .unwrap_or(0);
+        if live > 0 {
+            live
+        } else {
+            self.columns.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Port of Go `progress.setTerminalColumns` for a live handle.
+    pub fn attach_columns_handle(&mut self, handle: ColumnsHandle) {
+        self.live_columns = Some(handle);
+    }
+
+    /// Current drawing width, honouring a resize.
+    pub fn terminal_columns(&self) -> i32 {
+        self.columns()
     }
 
     fn hide_cursor(&mut self) {
@@ -645,5 +677,41 @@ mod tests {
         let chunks = captured.lock().unwrap().clone();
         // cursor hide + one progress line
         assert_eq!(chunks.len(), 2, "chunks: {chunks:?}");
+    }
+
+    #[test]
+    fn resized_terminal_widens_the_bar() {
+        let _guard = CLOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        mock_time(
+            vec![at(1646564135000), at(1646564135200), at(1646564135600)],
+            at(0),
+        );
+        let mut bar = TextProgressBar::new(
+            Box::new(CaptureWriter(Arc::clone(&captured))),
+            80,
+            0,
+            "",
+            "",
+        );
+        assert_eq!(bar.terminal_columns(), 80);
+        bar.on_num(1);
+        bar.on_name("file.bin");
+        bar.on_size(1000);
+        bar.on_step(10);
+        assert_eq!(display_length(&captured.lock().unwrap()[1]), 80);
+
+        // The resize poller publishes the new width; the next repaint follows.
+        let handle: ColumnsHandle = Arc::new(AtomicI32::new(120));
+        bar.attach_columns_handle(Arc::clone(&handle));
+        assert_eq!(bar.terminal_columns(), 120);
+        bar.on_step(20);
+        let chunks = captured.lock().unwrap().clone();
+        let widened = display_length(&chunks[chunks.len() - 1]);
+        // Integer division of the bar length can add one column.
+        assert!(
+            (119..=121).contains(&widened),
+            "expected ~120 columns after the resize, got {widened}"
+        );
     }
 }

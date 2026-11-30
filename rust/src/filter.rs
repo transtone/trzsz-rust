@@ -49,6 +49,14 @@ pub struct TrzszFilter {
     zmodem: Arc<Mutex<Option<Arc<crate::zmodem_pump::ZmodemSession>>>>,
     /// Paths queued for the next upload trigger (Go `OneTimeUpload`).
     pending_upload: Arc<Mutex<Option<Vec<String>>>>,
+    /// Go `tunnelConnector`: opens the jump host's tunnel port.
+    tunnel_connector: Option<crate::relay::TunnelConnector>,
+    /// Go `redrawScreenFunc`, called when the terminal width changes.
+    redraw_screen: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Live terminal width shared with the progress bar (resize support).
+    columns: crate::progress::ColumnsHandle,
+    /// Cursor hidden by us, so `reset_terminal` can restore it.
+    cursor_hidden: bool,
     closing: Arc<Mutex<bool>>,
 }
 
@@ -64,6 +72,9 @@ impl TrzszFilter {
         if options.detect_trace_log {
             crate::tracelog::global().arm();
         }
+        let columns = Arc::new(std::sync::atomic::AtomicI32::new(i32::from(
+            options.terminal_columns,
+        )));
         Self {
             client_in,
             client_out,
@@ -74,6 +85,10 @@ impl TrzszFilter {
             active_control: Arc::new(Mutex::new(None)),
             zmodem: Arc::new(Mutex::new(None)),
             pending_upload: Arc::new(Mutex::new(None)),
+            tunnel_connector: None,
+            redraw_screen: None,
+            columns,
+            cursor_hidden: false,
             closing: Arc::new(Mutex::new(false)),
         }
     }
@@ -100,6 +115,56 @@ impl TrzszFilter {
     /// Go `SetTerminalColumns`.
     pub fn set_terminal_columns(&mut self, columns: u16) {
         self.options.terminal_columns = columns;
+        self.columns
+            .store(i32::from(columns), std::sync::atomic::Ordering::SeqCst);
+        if let Ok(callback) = self.redraw_screen_callback() {
+            callback();
+        }
+    }
+
+    /// The live width handle, so a resize poller can update it.
+    pub fn columns_handle(&self) -> crate::progress::ColumnsHandle {
+        Arc::clone(&self.columns)
+    }
+
+    fn redraw_screen_callback(&self) -> Result<Arc<dyn Fn() + Send + Sync>, ()> {
+        self.redraw_screen.clone().ok_or(())
+    }
+
+    /// Go `SetRedrawScreenFunc`.
+    pub fn set_redraw_screen_func(&mut self, func: Arc<dyn Fn() + Send + Sync>) {
+        self.redraw_screen = Some(func);
+    }
+
+    /// Go `SetTunnelConnector`: without it a tunneled trigger stays on the
+    /// terminal (the server still announces its port).
+    pub fn set_tunnel_connector(&mut self, connector: crate::relay::TunnelConnector) {
+        self.tunnel_connector = Some(connector);
+    }
+
+    /// Go `SetZmodemAutoRename`.
+    pub fn set_zmodem_auto_rename(&mut self, auto_rename: bool) {
+        self.config.zmodem_auto_rename = Some(auto_rename);
+    }
+
+    /// Go `ResetTerminal`: show the cursor again if we hid it.
+    pub fn reset_terminal(&mut self) {
+        if self.cursor_hidden {
+            let mut out = std::io::stdout();
+            let _ = out.write_all(b"\x1b[?25h");
+            let _ = out.flush();
+            self.cursor_hidden = false;
+        }
+    }
+
+    /// Hides the cursor while a transfer runs (Go `hideCursor`).
+    pub fn hide_cursor(&mut self) {
+        if !self.cursor_hidden {
+            let mut out = std::io::stdout();
+            let _ = out.write_all(b"\x1b[?25l");
+            let _ = out.flush();
+            self.cursor_hidden = true;
+        }
     }
 
     /// Go `SetDefaultUploadPath`.
@@ -239,12 +304,26 @@ impl TrzszFilter {
                 let mut transfer =
                     Transfer::new(Box::new(SharedPtyWriter(Arc::clone(&self.server_in))));
                 transfer.prompt_ask_stop = should_ask_before_stop(&trigger.version);
+                // Let the progress bar follow a resize.
+                transfer.set_progress_columns_handle(Arc::clone(&self.columns));
                 // Go `tmuxccWriteAll` framing when the trigger came wrapped.
                 if !trigger.tmux_pane_id.is_empty() {
                     transfer.set_tmux_pane_id(trigger.tmux_pane_id.clone());
                 }
                 let control = transfer.control();
                 control.set_prompt_output(Box::new(std::io::stdout()));
+                // Go `handleTrzsz`: connect the tunnel before any protocol line
+                // is written, so `ACT` already travels over it.
+                if trigger.port > 0
+                    && !trigger.unique_id.is_empty()
+                    && let Some(connector) = self.tunnel_connector.clone()
+                {
+                    transfer.connect_to_tunnel(
+                        move |port| connector(port),
+                        &trigger.unique_id,
+                        trigger.port,
+                    );
+                }
                 *self.active_control.lock().expect("control lock") = Some(control);
                 worker = Some(std::thread::spawn(move || {
                     run_client(&mut transfer, &trigger, &config)
@@ -582,6 +661,98 @@ mod tests {
         let mut filter = filter();
         filter.close();
         assert!(filter.run().is_ok());
+    }
+
+    /// Go `handleTrzsz`: a trigger announcing a tunnel port makes the client
+    /// dial it through the connector before any protocol line is written.
+    #[test]
+    fn tunneled_trigger_dials_the_connector() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static DIALED: AtomicBool = AtomicBool::new(false);
+        DIALED.store(false, Ordering::SeqCst);
+
+        // A stand-in for the server's tunnel port: hello exchange only.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (act_tx, act_rx) = crossbeam_channel::bounded::<String>(1);
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 100];
+            let n = match stream.read(&mut buf) {
+                Ok(n) => n,
+                Err(_) => return,
+            };
+            let hello = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let uid = hello
+                .trim_start_matches("::TRZSZ::CLIENT::HELLO::")
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let _ = stream.write_all(format!("::TRZSZ::SERVER::HELLO::{uid}:{port}").as_bytes());
+            // Whatever the client writes next (the ACT line) proves the
+            // transfer moved onto the tunnel.
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let _ = act_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            // Fail the handshake so the client gives up quickly.
+            let _ = stream.write_all(b"#fail:boom\r\n");
+        });
+
+        let client: Arc<StdMutex<Vec<u8>>> = Arc::new(StdMutex::new(Vec::new()));
+        let server_in: Arc<StdMutex<Vec<u8>>> = Arc::new(StdMutex::new(Vec::new()));
+        let trigger = format!("::TRZSZ:TRANSFER:S:1.2.0:1680000000000:{port}\r\n");
+        let mut filter = TrzszFilter::new(
+            Box::new(std::io::Cursor::new(Vec::<u8>::new())),
+            Box::new(RecordingWriter(client)),
+            Box::new(RecordingWriter(server_in)),
+            Box::new(std::io::Cursor::new(trigger.into_bytes())),
+            FilterOptions::default(),
+        );
+        filter.set_tunnel_connector(Arc::new(move |port: u16| {
+            DIALED.store(true, Ordering::SeqCst);
+            std::net::TcpStream::connect(("127.0.0.1", port)).ok()
+        }));
+        // The run loop waits for the peer, so drive it in the background and
+        // assert on the two observable effects instead of on its return.
+        std::thread::spawn(move || {
+            let _ = filter.run();
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !DIALED.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(DIALED.load(Ordering::SeqCst), "connector was not used");
+        let first_line = act_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or_default();
+        assert!(
+            first_line.starts_with("#ACT:"),
+            "expected the ACT over the tunnel, got {first_line:?}"
+        );
+    }
+
+    #[test]
+    fn missing_setters_are_wired() {
+        let mut filter = filter();
+        filter.set_zmodem_auto_rename(true);
+        assert_eq!(filter.config().zmodem_auto_rename, Some(true));
+
+        let redrawn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&redrawn);
+        filter.set_redraw_screen_func(Arc::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        filter.set_terminal_columns(100);
+        assert_eq!(filter.options().terminal_columns, 100);
+        assert_eq!(redrawn.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Cursor state toggles exactly once each way.
+        filter.hide_cursor();
+        assert!(filter.cursor_hidden);
+        filter.reset_terminal();
+        assert!(!filter.cursor_hidden);
     }
 
     #[test]
