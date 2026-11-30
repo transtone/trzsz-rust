@@ -311,6 +311,9 @@ ZmodemAutoRename = no
 
 Want to write your own ssh client that supports trzsz? Please check the [go ssh client example](https://github.com/trzsz/trzsz-go/blob/main/examples/ssh_client.go).
 
+A Rust port lives in [rust/](rust/README.md): same wire protocol, same CLI, and
+an embeddable `TrzszFilter` (see [examples/ssh_client.rs](rust/examples/ssh_client.rs)).
+
 ### Screenshot
 
 ##### Windows
