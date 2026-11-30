@@ -5,6 +5,7 @@ pub mod cli;
 pub mod config;
 pub mod console;
 pub mod drag;
+pub mod filter;
 pub mod fork;
 pub mod osc52;
 pub mod progress;

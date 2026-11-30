@@ -55,6 +55,7 @@ pub struct TransferControl {
     /// Client input sink while prompting (the stdout the prompt is drawn on).
     prompt_out: Mutex<Option<Box<dyn Write + Send>>>,
     stop_tx: crossbeam_channel::Sender<()>,
+    buf_tx: crossbeam_channel::Sender<Vec<u8>>,
 }
 
 impl TransferControl {
@@ -69,6 +70,7 @@ impl TransferControl {
             prompting: AtomicBool::new(false),
             prompt_out: Mutex::new(None),
             stop_tx: buffer.stop_sender(),
+            buf_tx: buffer.sender(),
         }
     }
 
@@ -120,6 +122,12 @@ impl TransferControl {
 
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Clone of the transfer's input buffer sender, so the filter can hand
+    /// server bytes to a running transfer.
+    pub fn buffer_sender(&self) -> crossbeam_channel::Sender<Vec<u8>> {
+        self.buf_tx.clone()
     }
 
     /// Port of Go `cleanInput`'s `stopped.Store(true)`.

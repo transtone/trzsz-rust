@@ -1,0 +1,377 @@
+//! Port of Go `TrzszFilter` (`trzsz/filter.go`): the embeddable wrapper object.
+//!
+//! Wire it to four streams — client in/out (the terminal) and server in/out
+//! (the ssh session / pty) — and call [`TrzszFilter::run`]. The CLI builds the
+//! same object over stdin/stdout and a pty, so this is the API library users
+//! get (`examples/`).
+//!
+//! Not covered yet (see RUST_PORT_PLAN.md WP4 / WP5 / WP6): the zmodem pump,
+//! tmux control mode and relay-in-filter. The setters exist so callers can arm
+//! them once the plumbing lands.
+
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+
+use crate::config::TrzszConfig;
+use crate::proto::TransferControl;
+use crate::proto::error::TrzszError;
+use crate::proto::transfer::Transfer;
+use crate::wrapper::{TRIGGER, find_last, parse_trigger, run_client, should_ask_before_stop};
+
+/// Port of Go `filterOptions`.
+#[derive(Debug, Clone, Default)]
+pub struct FilterOptions {
+    /// Go `DetectTraceLog` (`-t`).
+    pub detect_trace_log: bool,
+    /// Go `EnableZmodem` (`-z`): detection is ported, the pump is not.
+    pub enable_zmodem: bool,
+    /// Go `EnableDragFile` (`-d`): parsing is ported, the upload hook is not.
+    pub enable_drag_file: bool,
+    /// Go `EnableOSC52` (`-o`).
+    pub enable_osc52: bool,
+    pub terminal_columns: u16,
+}
+
+/// A writer shared between the input pump and the transfer thread.
+pub(crate) type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+
+/// Port of Go `TrzszFilter`.
+pub struct TrzszFilter {
+    client_in: Box<dyn Read + Send>,
+    client_out: Box<dyn Write + Send>,
+    server_in: SharedWriter,
+    server_out: Box<dyn Read + Send>,
+    options: FilterOptions,
+    config: TrzszConfig,
+    active_control: Arc<Mutex<Option<Arc<TransferControl>>>>,
+    /// Paths queued for the next upload trigger (Go `OneTimeUpload`).
+    pending_upload: Arc<Mutex<Option<Vec<String>>>>,
+    closing: Arc<Mutex<bool>>,
+}
+
+impl TrzszFilter {
+    /// Go `NewTrzszFilter(clientIn, clientOut, serverIn, serverOut, options)`.
+    pub fn new(
+        client_in: Box<dyn Read + Send>,
+        client_out: Box<dyn Write + Send>,
+        server_in: Box<dyn Write + Send>,
+        server_out: Box<dyn Read + Send>,
+        options: FilterOptions,
+    ) -> Self {
+        if options.detect_trace_log {
+            crate::tracelog::global().arm();
+        }
+        Self {
+            client_in,
+            client_out,
+            server_in: Arc::new(Mutex::new(server_in)),
+            server_out,
+            options,
+            config: TrzszConfig::default(),
+            active_control: Arc::new(Mutex::new(None)),
+            pending_upload: Arc::new(Mutex::new(None)),
+            closing: Arc::new(Mutex::new(false)),
+        }
+    }
+
+    /// A handle on the server writer, for callers that keep their own pty.
+    pub fn server_writer(&self) -> SharedWriter {
+        Arc::clone(&self.server_in)
+    }
+
+    /// Load `~/.trzsz.conf` defaults (the CLI does this before `run`).
+    pub fn with_config(mut self, config: TrzszConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    pub fn options(&self) -> &FilterOptions {
+        &self.options
+    }
+
+    pub fn config(&self) -> &TrzszConfig {
+        &self.config
+    }
+
+    /// Go `SetTerminalColumns`.
+    pub fn set_terminal_columns(&mut self, columns: u16) {
+        self.options.terminal_columns = columns;
+    }
+
+    /// Go `SetDefaultUploadPath`.
+    pub fn set_default_upload_path(&mut self, path: impl Into<String>) {
+        self.config.default_upload_path = Some(path.into());
+    }
+
+    /// Go `SetDefaultDownloadPath`.
+    pub fn set_default_download_path(&mut self, path: impl Into<String>) {
+        self.config.default_download_path = Some(path.into());
+    }
+
+    /// Go `SetAllowedAutoUploadDirs`.
+    pub fn set_allowed_auto_upload_dirs(&mut self, dirs: impl Into<String>) {
+        self.config.allowed_auto_upload_dirs = Some(dirs.into());
+    }
+
+    /// Go `SetDragFileUploadCommand`.
+    pub fn set_drag_file_upload_command(&mut self, command: impl Into<String>) {
+        self.config.drag_file_upload_command = Some(command.into());
+    }
+
+    /// Go `SetProgressColorPair`.
+    pub fn set_progress_color_pair(&mut self, pair: impl Into<String>) {
+        self.config.progress_color_pair = Some(pair.into());
+    }
+
+    /// Go `IsTransferringFiles`.
+    pub fn is_transferring_files(&self) -> bool {
+        self.active_control
+            .lock()
+            .map(|slot| slot.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Go `StopTransferringFiles`.
+    pub fn stop_transferring_files(&self, stop_and_delete: bool) {
+        if let Ok(slot) = self.active_control.lock()
+            && let Some(control) = slot.as_ref()
+        {
+            control.stop(stop_and_delete, std::time::Duration::ZERO);
+        }
+    }
+
+    /// Go `UploadFiles`: queue paths for the next upload trigger.
+    pub fn upload_files(&self, paths: Vec<String>) {
+        if let Ok(mut slot) = self.pending_upload.lock() {
+            *slot = Some(paths);
+        }
+    }
+
+    /// Go `OneTimeUpload`: upload once, then fall back to the configured paths.
+    pub fn one_time_upload(&self, paths: Vec<String>) {
+        self.upload_files(paths);
+    }
+
+    /// Go `Close`: stop the loop.
+    pub fn close(&self) {
+        if let Ok(mut closing) = self.closing.lock() {
+            *closing = true;
+        }
+    }
+
+    fn is_closing(&self) -> bool {
+        self.closing.lock().map(|closing| *closing).unwrap_or(true)
+    }
+
+    /// Go `Run`: pump the server output into the client, inject trzsz when the
+    /// server prints a trigger, and hand client input to the running transfer.
+    pub fn run(&mut self) -> Result<(), TrzszError> {
+        self.spawn_input_pump();
+
+        let mut buf = vec![0u8; 16 * 1024];
+        let mut tail: Vec<u8> = Vec::new();
+        let mut osc52 = self
+            .options
+            .enable_osc52
+            .then(crate::osc52::Osc52Detector::new);
+        let mut worker: Option<std::thread::JoinHandle<Result<String, TrzszError>>> = None;
+        let mut stdout = std::mem::replace(&mut self.client_out, Box::new(std::io::sink()));
+
+        loop {
+            if self.is_closing() {
+                break;
+            }
+            let n = match self.server_out.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            let chunk = &buf[..n];
+            if let Some(detector) = osc52.as_mut() {
+                detector.detect(chunk);
+            }
+
+            let control = self.active_control.lock().expect("control lock").clone();
+            if let Some(control) = control {
+                if control.buffer_sender().send(chunk.to_vec()).is_err() {
+                    break;
+                }
+                // Finish the hand-off once the client thread is done.
+                if worker.as_ref().is_some_and(|handle| handle.is_finished())
+                    && let Some(handle) = worker.take()
+                {
+                    let result = handle.join().unwrap_or_else(|_| {
+                        Err(TrzszError::simple("client transfer thread panicked"))
+                    });
+                    *self.active_control.lock().expect("control lock") = None;
+                    if let Err(e) = result {
+                        let _ = stdout.write_all(format!("\r\ntrzsz: {e}\r\n").as_bytes());
+                        let _ = stdout.flush();
+                    }
+                }
+                continue;
+            }
+
+            let mut search = tail.clone();
+            search.extend_from_slice(chunk);
+            if let Some(trigger) = parse_trigger(&search) {
+                let trigger_at = find_last(&search, TRIGGER).unwrap_or(search.len());
+                let _ = stdout.write_all(&search[..trigger_at]);
+                let _ = stdout.flush();
+                tail.clear();
+
+                let config = self.config_for_trigger();
+                let mut transfer =
+                    Transfer::new(Box::new(SharedPtyWriter(Arc::clone(&self.server_in))));
+                transfer.prompt_ask_stop = should_ask_before_stop(&trigger.version);
+                let control = transfer.control();
+                control.set_prompt_output(Box::new(std::io::stdout()));
+                *self.active_control.lock().expect("control lock") = Some(control);
+                worker = Some(std::thread::spawn(move || {
+                    run_client(&mut transfer, &trigger, &config)
+                }));
+                continue;
+            }
+
+            let out = crate::tracelog::write_log(chunk, "svrout");
+            let _ = stdout.write_all(&out);
+            let _ = stdout.flush();
+
+            tail.extend_from_slice(chunk);
+            if tail.len() > 256 {
+                let drain = tail.len() - 256;
+                tail.drain(..drain);
+            }
+        }
+
+        if let Some(handle) = worker.take() {
+            let _ = handle.join();
+        }
+        self.client_out = stdout;
+        Ok(())
+    }
+
+    /// The queued `one_time_upload` wins over the configured upload path.
+    fn config_for_trigger(&self) -> TrzszConfig {
+        let mut config = self.config.clone();
+        if let Ok(mut pending) = self.pending_upload.lock()
+            && let Some(paths) = pending.take()
+        {
+            config.default_upload_path = Some(paths.join(";"));
+        }
+        config
+    }
+
+    /// Port of the client input half of Go `filter.go`: while a transfer runs,
+    /// keystrokes belong to it (Ctrl-C prompt); otherwise they go to the server.
+    fn spawn_input_pump(&mut self) {
+        let mut client_in = std::mem::replace(&mut self.client_in, Box::new(std::io::empty()));
+        let server_in = Arc::clone(&self.server_in);
+        let active_control = Arc::clone(&self.active_control);
+        let closing = Arc::clone(&self.closing);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                if closing.lock().map(|closing| *closing).unwrap_or(true) {
+                    return;
+                }
+                match client_in.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        let chunk = &buf[..n];
+                        if let Some(control) = active_control.lock().expect("control lock").clone()
+                        {
+                            control.handle_client_input(chunk);
+                            continue;
+                        }
+                        let chunk = crate::tracelog::write_log(chunk, "stdin");
+                        let mut writer = server_in.lock().expect("server writer lock");
+                        if writer.write_all(&chunk).is_err() {
+                            return;
+                        }
+                        let _ = writer.flush();
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Writer that hands transfer output to the server (and traces it).
+struct SharedPtyWriter(SharedWriter);
+
+impl Write for SharedPtyWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut writer = self.0.lock().expect("server writer lock");
+        writer.write_all(buf)?;
+        writer.flush()?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut writer = self.0.lock().expect("server writer lock");
+        writer.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn filter() -> TrzszFilter {
+        TrzszFilter::new(
+            Box::new(std::io::empty()),
+            Box::new(std::io::sink()),
+            Box::new(std::io::sink()),
+            Box::new(std::io::empty()),
+            FilterOptions::default(),
+        )
+    }
+
+    #[test]
+    fn setters_land_in_the_options_and_config() {
+        let mut filter = filter();
+        filter.set_terminal_columns(120);
+        filter.set_default_download_path("/tmp/dl");
+        filter.set_default_upload_path("/tmp/ul");
+        filter.set_progress_color_pair("1;2;3");
+        filter.set_allowed_auto_upload_dirs("/tmp/a;/tmp/b");
+        filter.set_drag_file_upload_command("echo");
+        assert_eq!(filter.options().terminal_columns, 120);
+        assert_eq!(
+            filter.config().default_download_path.as_deref(),
+            Some("/tmp/dl")
+        );
+        assert_eq!(
+            filter.config().default_upload_path.as_deref(),
+            Some("/tmp/ul")
+        );
+        assert_eq!(
+            filter.config().progress_color_pair.as_deref(),
+            Some("1;2;3")
+        );
+        assert_eq!(
+            filter.config().allowed_auto_upload_dirs.as_deref(),
+            Some("/tmp/a;/tmp/b")
+        );
+        assert!(!filter.is_transferring_files());
+    }
+
+    #[test]
+    fn close_stops_the_run_loop() {
+        let mut filter = filter();
+        filter.close();
+        assert!(filter.run().is_ok());
+    }
+
+    #[test]
+    fn queued_upload_replaces_the_configured_path() {
+        let filter = filter();
+        filter.upload_files(vec!["/tmp/a".to_string(), "/tmp/b".to_string()]);
+        assert_eq!(
+            filter.config_for_trigger().default_upload_path.as_deref(),
+            Some("/tmp/a;/tmp/b")
+        );
+        // Consumed once.
+        assert!(filter.config_for_trigger().default_upload_path.is_none());
+    }
+}
