@@ -21,6 +21,12 @@ pub struct DragFilesInfo {
 /// platform specific path parsing. tmux control mode decoding comes with the
 /// relay.
 pub fn detect_drag_files(buf: &[u8]) -> DragFilesInfo {
+    detect_drag_files_with(buf, crate::proto::transfer::affected_by_windows())
+}
+
+/// Same as [`detect_drag_files`] with the platform branch forced. Tests use it
+/// so they never race on the global `AFFECTED_BY_WINDOWS` flag.
+pub fn detect_drag_files_with(buf: &[u8], windows: bool) -> DragFilesInfo {
     let mut info = DragFilesInfo::default();
     if buf.len() < 2 {
         // fast return for keystrokes
@@ -35,7 +41,7 @@ pub fn detect_drag_files(buf: &[u8]) -> DragFilesInfo {
         if filtered.is_empty() {
             return info;
         }
-        parse_platform(&filtered, &mut info);
+        parse_platform(&filtered, &mut info, windows);
         return info;
     }
 
@@ -51,12 +57,12 @@ pub fn detect_drag_files(buf: &[u8]) -> DragFilesInfo {
         buf = &buf[3..];
     }
 
-    parse_platform(buf, &mut info);
+    parse_platform(buf, &mut info, windows);
     info
 }
 
-fn parse_platform(buf: &[u8], info: &mut DragFilesInfo) {
-    if crate::proto::transfer::affected_by_windows() {
+fn parse_platform(buf: &[u8], info: &mut DragFilesInfo, windows: bool) {
+    if windows {
         detect_drag_files_on_windows(buf, info);
     } else {
         detect_drag_files_on_unix(buf, info);
@@ -256,7 +262,6 @@ pub fn dragged_paths(buf: &[u8]) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::transfer::set_affected_by_windows;
 
     fn temp_file(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -275,23 +280,16 @@ mod tests {
 
     #[test]
     fn keystrokes_are_ignored() {
-        set_affected_by_windows(false);
-        assert!(detect_drag_files(b"a").files.is_empty());
-        assert!(detect_drag_files(b"ls\r").files.is_empty());
-    }
-
-    /// The parser branch follows the platform, exactly like Go's
-    /// `isRunningOnWindows()` switch.
-    fn use_native_branch() {
-        set_affected_by_windows(cfg!(windows));
+        assert!(detect_drag_files_with(b"a", false).files.is_empty());
+        assert!(detect_drag_files_with(b"ls\r", false).files.is_empty());
     }
 
     #[test]
     fn detects_a_dropped_file() {
-        use_native_branch();
+        let windows = cfg!(windows);
         let file = temp_file("dropped.txt");
         let input = format!("{}\r", file.to_string_lossy());
-        let info = detect_drag_files(input.as_bytes());
+        let info = detect_drag_files_with(input.as_bytes(), windows);
         assert_eq!(info.files, vec![file.to_string_lossy().into_owned()]);
         assert!(!info.has_dir);
         assert!(info.prefix);
@@ -300,19 +298,17 @@ mod tests {
 
     #[test]
     fn bracketed_paste_markers_are_stripped() {
-        use_native_branch();
         let file = temp_file("bracketed.txt");
         let input = format!("\x1b[200~{}\x1b[201~\r", file.to_string_lossy());
-        let info = detect_drag_files(input.as_bytes());
+        let info = detect_drag_files_with(input.as_bytes(), cfg!(windows));
         assert_eq!(info.files, vec![file.to_string_lossy().into_owned()]);
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 
     #[test]
     fn missing_paths_are_dropped() {
-        set_affected_by_windows(false);
         assert!(
-            detect_drag_files(b"/definitely/not/here\r")
+            detect_drag_files_with(b"/definitely/not/here\r", false)
                 .files
                 .is_empty()
         );
@@ -320,11 +316,10 @@ mod tests {
 
     #[test]
     fn directories_are_flagged() {
-        use_native_branch();
         let file = temp_file("in_dir.txt");
         let dir = file.parent().unwrap().to_string_lossy().into_owned();
         let input = format!("{dir}\r");
-        let info = detect_drag_files(input.as_bytes());
+        let info = detect_drag_files_with(input.as_bytes(), cfg!(windows));
         assert_eq!(info.files, vec![dir]);
         assert!(info.has_dir);
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
