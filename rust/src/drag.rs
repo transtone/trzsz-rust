@@ -20,8 +20,11 @@ pub struct DragFilesInfo {
 /// Port of Go `detectDragFiles`: paste markers, warp terminal prefixes and the
 /// platform specific path parsing. tmux control mode decoding comes with the
 /// relay.
+///
+/// The branch follows the real platform, exactly like Go's
+/// `isRunningOnWindows()`; `SetAffectedByWindows` only affects the protocol.
 pub fn detect_drag_files(buf: &[u8]) -> DragFilesInfo {
-    detect_drag_files_with(buf, crate::proto::transfer::affected_by_windows())
+    detect_drag_files_with(buf, cfg!(windows))
 }
 
 /// Same as [`detect_drag_files`] with the platform branch forced. Tests use it
@@ -122,11 +125,19 @@ fn detect_file_path(path: &str, info: &mut DragFilesInfo) -> bool {
     false
 }
 
-/// Port of `detectDragFilesOnWindows`: drive letter paths and MSYS `/c/...`
-/// input. The `cygpath` fallback for Cygwin paths is not implemented.
+/// Port of `detectDragFilesOnWindows`: drive letter paths, MSYS `/c/...` input
+/// and the Cygwin fallback through `cygpath`.
 fn detect_drag_files_on_windows(buf: &[u8], info: &mut DragFilesInfo) {
     let text = String::from_utf8_lossy(buf);
     let rest = text.as_ref();
+
+    // Go tries `cygpath` first for anything that starts with `/`.
+    if ((rest.starts_with('\'') && rest[1..].starts_with('/')) || rest.starts_with('/'))
+        && let Some(cygpath) = get_cygpath()
+    {
+        detect_drag_files_with_cygpath(&cygpath, rest, info);
+        return;
+    }
 
     if rest.starts_with('/') {
         // MSYS style `/c/Users/...`
@@ -175,6 +186,52 @@ fn detect_drag_files_on_windows(buf: &[u8], info: &mut DragFilesInfo) {
             break;
         }
         cursor = left;
+    }
+}
+
+/// Port of Go `getCygpath`: `TRZSZ_CYGPATH` (test hook) wins, then
+/// `cygpath.exe` next to our own executable. Go checks the parent process
+/// directory; the difference only matters when launched from Cygwin itself.
+fn get_cygpath() -> Option<String> {
+    if let Some(path) = std::env::var_os("TRZSZ_CYGPATH") {
+        let path = path.to_string_lossy().into_owned();
+        return (!path.is_empty()).then_some(path);
+    }
+    let exe = std::env::current_exe().ok()?;
+    let candidate = exe.parent()?.join("cygpath.exe");
+    candidate
+        .is_file()
+        .then(|| candidate.to_string_lossy().into_owned())
+}
+
+/// Port of Go `detectDragFilesWithCygpath`: shell-split, then `cygpath -w` per
+/// token; any failure rejects the whole drop.
+pub fn detect_drag_files_with_cygpath(cygpath: &str, text: &str, info: &mut DragFilesInfo) {
+    let Some(paths) = shlex::split(text) else {
+        return;
+    };
+    if paths.is_empty() {
+        return;
+    }
+    for path in paths {
+        let Ok(output) = std::process::Command::new(cygpath)
+            .arg("-w")
+            .arg(&path)
+            .output()
+        else {
+            info.files.clear();
+            return;
+        };
+        if !output.status.success() {
+            info.files.clear();
+            return;
+        }
+        let converted = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !detect_file_path(&converted, info) {
+            info.files.clear();
+            return;
+        }
+        info.prefix = true;
     }
 }
 
@@ -339,5 +396,50 @@ mod tests {
         let (path, rest) = next_win_path(input);
         assert_eq!(path, "C:\\Users\\me\\file with spaces.txt");
         assert_eq!(rest, "\r");
+    }
+
+    /// The Cygwin fallback shells out to `cygpath -w`; a stub script stands in
+    /// for the real binary so the conversion is testable off Cygwin. Windows is
+    /// skipped: `Command` cannot execute a `.bat` stub without `cmd`.
+    #[test]
+    #[cfg_attr(windows, ignore = "a .bat stub needs cmd /c")]
+    fn cygpath_stub_converts_and_rejects() {
+        let file = temp_file("cyg.txt");
+        let win_path = file.to_string_lossy().into_owned();
+        let dir = file.parent().unwrap().to_path_buf();
+        let stub = dir.join(if cfg!(windows) { "stub.bat" } else { "stub.sh" });
+        let script = if cfg!(windows) {
+            format!("@echo {win_path}")
+        } else {
+            format!("#!/bin/sh\necho '{win_path}'")
+        };
+        std::fs::write(&stub, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perm = std::fs::metadata(&stub).unwrap().permissions();
+            perm.set_mode(0o755);
+            std::fs::set_permissions(&stub, perm).unwrap();
+        }
+
+        let mut info = DragFilesInfo::default();
+        detect_drag_files_with_cygpath(
+            &stub.to_string_lossy(),
+            "/cygdrive/c/Users/me/cyg.txt\r",
+            &mut info,
+        );
+        assert_eq!(info.files, vec![win_path.clone()]);
+        assert!(info.prefix);
+        assert!(!info.has_dir);
+
+        // A failing `cygpath` rejects the whole drop, like Go.
+        let mut info = DragFilesInfo::default();
+        detect_drag_files_with_cygpath(
+            &dir.join("no-such-cygpath").to_string_lossy(),
+            "/cygdrive/c/x\r",
+            &mut info,
+        );
+        assert!(info.files.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

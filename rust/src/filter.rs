@@ -262,12 +262,22 @@ impl TrzszFilter {
     }
 
     /// Port of the client input half of Go `filter.go`: while a transfer runs,
-    /// keystrokes belong to it (Ctrl-C prompt); otherwise they go to the server.
+    /// keystrokes belong to it (Ctrl-C prompt); otherwise they go to the server
+    /// unless they are a dragged path (`-d`), which starts an upload instead.
     fn spawn_input_pump(&mut self) {
         let mut client_in = std::mem::replace(&mut self.client_in, Box::new(std::io::empty()));
         let server_in = Arc::clone(&self.server_in);
         let active_control = Arc::clone(&self.active_control);
         let closing = Arc::clone(&self.closing);
+        let drag = self.options.enable_drag_file.then(|| DragState {
+            upload_command: self
+                .config
+                .drag_file_upload_command
+                .clone()
+                .unwrap_or_else(|| "trz".to_string()),
+            buffer: Vec::new(),
+        });
+        let mut drag = drag.map(|state| Arc::new(Mutex::new(state)));
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             loop {
@@ -281,6 +291,11 @@ impl TrzszFilter {
                         if let Some(control) = active_control.lock().expect("control lock").clone()
                         {
                             control.handle_client_input(chunk);
+                            continue;
+                        }
+                        if let Some(state) = drag.as_mut()
+                            && handle_drag_input(state, &server_in, chunk)
+                        {
                             continue;
                         }
                         let chunk = crate::tracelog::write_log(chunk, "stdin");
@@ -299,6 +314,88 @@ impl TrzszFilter {
 /// Writer that hands transfer output to the server (and traces it).
 struct SharedPtyWriter(SharedWriter);
 
+/// State of the drag detection while the operator is still dropping files.
+struct DragState {
+    upload_command: String,
+    buffer: Vec<u8>,
+}
+
+/// Go `uploadDragFiles` command line: `trz`, plus `-d` for directories.
+pub(crate) fn drag_upload_command(base: &str, has_dir: bool) -> String {
+    if has_dir {
+        format!("{base} -d")
+    } else {
+        base.to_string()
+    }
+}
+
+/// Handles one client input chunk with drag detection enabled.
+///
+/// Returns `true` when the chunk was taken over (either buffered as a possible
+/// drop, or turned into an upload), mirroring Go's `sendInput` where dropped
+/// paths are never forwarded to the server.
+fn handle_drag_input(
+    state: &Arc<Mutex<DragState>>,
+    server_in: &SharedWriter,
+    chunk: &[u8],
+) -> bool {
+    let (buffered, candidate) = {
+        let Ok(mut state) = state.lock() else {
+            return false;
+        };
+        if !state.buffer.is_empty() {
+            state.buffer.extend_from_slice(chunk);
+            (true, false)
+        } else {
+            let info = crate::drag::detect_drag_files(chunk);
+            if info.files.is_empty() && !info.prefix {
+                (false, false)
+            } else {
+                state.buffer.extend_from_slice(chunk);
+                (true, true)
+            }
+        }
+    };
+    if !buffered {
+        return false;
+    }
+    if candidate {
+        // Go waits 300 ms for the rest of the paste / drop, then decides.
+        let state = Arc::clone(state);
+        let server_in = Arc::clone(server_in);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let (buffer, command) = {
+                let Ok(mut state) = state.lock() else {
+                    return;
+                };
+                let buffer = std::mem::take(&mut state.buffer);
+                (buffer, state.upload_command.clone())
+            };
+            let info = crate::drag::detect_drag_files(&buffer);
+            if info.files.is_empty() {
+                // Not a drop after all: forward it untouched.
+                if let Ok(mut writer) = server_in.lock() {
+                    let _ = writer.write_all(&buffer);
+                    let _ = writer.flush();
+                }
+                return;
+            }
+            let upload = format!("{}\r", drag_upload_command(&command, info.has_dir));
+            let upload = crate::tracelog::write_log(upload.as_bytes(), "upload");
+            if let Ok(mut writer) = server_in.lock() {
+                // Ctrl-C first, so a running trz / tsz is cancelled.
+                let _ = writer.write_all(&[0x03]);
+                let _ = writer.flush();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let _ = writer.write_all(&upload);
+                let _ = writer.flush();
+            }
+        });
+    }
+    true
+}
+
 impl Write for SharedPtyWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let mut writer = self.0.lock().expect("server writer lock");
@@ -316,6 +413,7 @@ impl Write for SharedPtyWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex as StdMutex;
 
     fn filter() -> TrzszFilter {
         TrzszFilter::new(
@@ -373,5 +471,78 @@ mod tests {
         );
         // Consumed once.
         assert!(filter.config_for_trigger().default_upload_path.is_none());
+    }
+
+    #[test]
+    fn drag_upload_command_adds_directory_flag() {
+        assert_eq!(drag_upload_command("trz", false), "trz");
+        assert_eq!(drag_upload_command("trz", true), "trz -d");
+        assert_eq!(drag_upload_command("my-trz -y", true), "my-trz -y -d");
+    }
+
+    /// A dropped path becomes `Ctrl-C` + `trz` in front of the server and is
+    /// never forwarded as terminal input.
+    #[test]
+    fn dropped_path_triggers_an_upload() {
+        let dir = std::env::temp_dir().join(format!(
+            "trzsz-rs-drag-upload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("dropped.txt");
+        std::fs::write(&file, b"x").unwrap();
+
+        let written: Arc<StdMutex<Vec<u8>>> = Arc::new(StdMutex::new(Vec::new()));
+        let sink = Arc::clone(&written);
+        let server_in: SharedWriter = Arc::new(Mutex::new(
+            Box::new(RecordingWriter(sink)) as Box<dyn Write + Send>
+        ));
+        let state = Arc::new(Mutex::new(DragState {
+            upload_command: "trz".to_string(),
+            buffer: Vec::new(),
+        }));
+
+        let input = format!("{}\r", file.to_string_lossy());
+        assert!(handle_drag_input(&state, &server_in, input.as_bytes()));
+        std::thread::sleep(std::time::Duration::from_millis(700));
+
+        let written = written.lock().unwrap().clone();
+        assert_eq!(written.first(), Some(&0x03), "Ctrl-C first: {written:?}");
+        let text = String::from_utf8_lossy(&written);
+        assert!(text.contains("trz\r"), "upload command missing: {text:?}");
+        assert!(!text.contains("dropped.txt"), "path leaked to the server");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_typing_is_forwarded() {
+        let written: Arc<StdMutex<Vec<u8>>> = Arc::new(StdMutex::new(Vec::new()));
+        let sink = Arc::clone(&written);
+        let server_in: SharedWriter = Arc::new(Mutex::new(
+            Box::new(RecordingWriter(sink)) as Box<dyn Write + Send>
+        ));
+        let state = Arc::new(Mutex::new(DragState {
+            upload_command: "trz".to_string(),
+            buffer: Vec::new(),
+        }));
+        assert!(!handle_drag_input(&state, &server_in, b"ls\r"));
+        assert!(written.lock().unwrap().is_empty());
+    }
+
+    struct RecordingWriter(Arc<StdMutex<Vec<u8>>>);
+
+    impl Write for RecordingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 }
