@@ -49,6 +49,43 @@ pub struct Trigger {
     pub port: u16,
     /// Go: `uniqueID == "1"` or a 13 digit id ending in `10`.
     pub win_server: bool,
+    /// tmux control mode wrapper, e.g. `%output %3 ` (empty outside `-CC`).
+    pub tmux_prefix: String,
+    /// tmux pane id, e.g. `%3` (empty outside `-CC`).
+    pub tmux_pane_id: String,
+}
+
+/// Port of Go `tmuxControlModeRegexp`:
+/// `((%output( %\d+ ))|(%extended-output( %\d+ )\d+ .*: )).*::TRZSZ:TRANSFER:`.
+///
+/// Returns the tmux prefix that wraps each output line and the pane id.
+pub fn tmux_control_prefix(output: &[u8]) -> Option<(String, String)> {
+    let idx = find_last(output, TRIGGER)?;
+    let head = &output[..idx];
+    // Walk back to the start of the line that carries the trigger.
+    let line_start = head
+        .iter()
+        .rposition(|&b| b == b'\n' || b == b'\r')
+        .map(|pos| pos + 1)
+        .unwrap_or(0);
+    let line = &output[line_start..idx];
+    let text = String::from_utf8_lossy(line).into_owned();
+
+    if let Some(rest) = text.strip_prefix("%output ") {
+        let pane = rest.split_whitespace().next()?;
+        if !pane.starts_with('%') {
+            return None;
+        }
+        return Some((format!("%output {pane} "), pane.to_string()));
+    }
+    if let Some(rest) = text.strip_prefix("%extended-output ") {
+        let pane = rest.split_whitespace().next()?;
+        if !pane.starts_with('%') {
+            return None;
+        }
+        return Some((format!("%extended-output {pane} 0 : "), pane.to_string()));
+    }
+    None
 }
 
 /// Port of Go `detectTrzsz` trigger parsing (without tmux control mode).
@@ -70,6 +107,7 @@ pub fn parse_trigger(output: &[u8]) -> Option<Trigger> {
     let unique_id = fields.next().unwrap_or_default().to_string();
     let port = fields.next().and_then(|p| p.parse().ok()).unwrap_or(0);
     let win_server = unique_id == "1" || (unique_id.len() == 13 && unique_id.ends_with("10"));
+    let (tmux_prefix, tmux_pane_id) = tmux_control_prefix(output).unzip();
 
     Some(Trigger {
         mode,
@@ -77,6 +115,8 @@ pub fn parse_trigger(output: &[u8]) -> Option<Trigger> {
         unique_id,
         port,
         win_server,
+        tmux_prefix: tmux_prefix.unwrap_or_default(),
+        tmux_pane_id: tmux_pane_id.unwrap_or_default(),
     })
 }
 
@@ -197,6 +237,23 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
         eprintln!("Warning: {warning}");
     }
 
+    // Go `checkTmux`: in a plain tmux pane the status line has to stop redrawing
+    // (it would trample the progress bar); its interval is restored on exit.
+    let tmux_info = match crate::tmux::check_tmux() {
+        Ok(info) => info,
+        Err(e) => {
+            eprintln!("trzsz: {e}");
+            return -3;
+        }
+    };
+    if tmux_info.mode == crate::tmux::TmuxMode::Normal {
+        let interval = crate::tmux::get_tmux_status_interval();
+        crate::tmux::set_tmux_status_interval("0");
+        crate::console::push_on_exit(move || {
+            crate::tmux::set_tmux_status_interval(&interval);
+        });
+    }
+
     // Console queries only make sense when we own a terminal; in tests and
     // scripts stdin/stdout are pipes.
     let has_terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
@@ -259,7 +316,11 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
         enable_zmodem: args.zmodem,
         enable_drag_file: args.dragfile,
         enable_osc52: args.osc52,
-        terminal_columns: cols,
+        terminal_columns: if tmux_info.pane_width > 0 {
+            tmux_info.pane_width as u16
+        } else {
+            cols
+        },
     };
     let mut filter = TrzszFilter::new(
         Box::new(std::io::stdin()),

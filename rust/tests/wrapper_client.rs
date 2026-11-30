@@ -76,6 +76,8 @@ fn trigger(mode: char) -> Trigger {
         unique_id: "1680000000000".to_string(),
         port: 0,
         win_server: false,
+        tmux_prefix: String::new(),
+        tmux_pane_id: String::new(),
     }
 }
 

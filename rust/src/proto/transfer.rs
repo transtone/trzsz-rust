@@ -230,6 +230,12 @@ pub struct Transfer {
     pub(crate) tunnel_rx: Option<crossbeam_channel::Receiver<std::net::TcpStream>>,
     pub(crate) tunnel_stream: Option<std::net::TcpStream>,
     pub(crate) progress: Option<Box<dyn Progress>>,
+    /// tmux control mode pane (`%3`); empty outside `tmux -CC`.
+    pub(crate) tmux_pane_id: String,
+    pub(crate) tmux_output_buf: std::sync::Mutex<Vec<u8>>,
+    pub(crate) tmux_begin_buf: std::sync::Mutex<Option<Vec<u8>>>,
+    /// `send` commands awaiting a `%begin/%end` ack.
+    pub(crate) tmux_pending_acks: std::sync::atomic::AtomicUsize,
     pub(crate) prompt_ask_stop: bool,
     #[allow(dead_code)] // read by the P2 resume path (Go `sendPrefixHash`)
     pub(crate) file_name_map: HashMap<usize, String>,
@@ -254,6 +260,10 @@ impl Transfer {
             tunnel_rx: None,
             tunnel_stream: None,
             progress: None,
+            tmux_pane_id: String::new(),
+            tmux_output_buf: std::sync::Mutex::new(Vec::new()),
+            tmux_begin_buf: std::sync::Mutex::new(None),
+            tmux_pending_acks: std::sync::atomic::AtomicUsize::new(0),
             prompt_ask_stop: true,
             file_name_map: HashMap::new(),
             created_files: Vec::new(),
@@ -515,9 +525,23 @@ impl Transfer {
         &self.buffer
     }
 
+    /// Mutable buffer access, for tests and single threaded callers.
+    pub fn buffer_mut(&mut self) -> &mut TrzszBuffer {
+        &mut self.buffer
+    }
+
+    /// `send` commands still waiting for a `%begin/%end` ack.
+    pub fn tmux_pending_acks(&self) -> usize {
+        self.tmux_pending_acks.load(Ordering::SeqCst)
+    }
+
     /// Port of Go `addReceivedData` (without tunnel / tmux).
     pub fn add_received_data(&self, buf: Vec<u8>) {
         if buf.is_empty() {
+            return;
+        }
+        if !self.tmux_pane_id.is_empty() {
+            self.handle_tmux_output(&buf);
             return;
         }
         if self.tunnel_connected {
@@ -571,8 +595,131 @@ impl Transfer {
 
     /// Port of Go `writeAll`.
     pub fn write_all(&mut self, buf: &[u8]) -> Result<(), TrzszError> {
+        // In tmux control mode the bytes travel as `send` commands (Go
+        // `tmuxccWriteAll`), unless a tunnel bypasses tmux.
+        if !self.tmux_pane_id.is_empty() && !self.tunnel_connected {
+            let pane_id = self.tmux_pane_id.clone();
+            return self.tmuxcc_write_all(buf, &pane_id);
+        }
         let buf = crate::tracelog::write_log(buf, "tosvr");
         super::encoding::write_all(&mut self.writer, &buf)
+    }
+
+    /// Sets the tmux control mode pane id (`%3`); empty disables the framing.
+    pub fn set_tmux_pane_id(&mut self, pane_id: impl Into<String>) {
+        self.tmux_pane_id = pane_id.into();
+    }
+
+    /// Port of Go `tmuxccWriteAll`: split into literal / hex `send` commands.
+    pub fn tmuxcc_write_all(&mut self, data: &[u8], pane_id: &str) -> Result<(), TrzszError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        for keys in crate::tmuxcc::split_send_keys(data) {
+            let cmd = crate::tmuxcc::format_send_keys(&format!("{pane_id} "), &keys);
+            let cmd = crate::tracelog::write_log(&cmd, "ttosvr");
+            self.tmux_pending_acks.fetch_add(1, Ordering::SeqCst);
+            super::encoding::write_all(&mut self.writer, &cmd)?;
+        }
+        Ok(())
+    }
+
+    /// Port of Go `handleTmuxOutput`: split lines, then classify each frame.
+    pub fn handle_tmux_output(&self, buf: &[u8]) {
+        let _ = crate::tracelog::write_log(buf, "rctout");
+        let mut data = {
+            let mut pending = self.tmux_output_buf.lock().expect("tmux buffer lock");
+            let mut data = std::mem::take(&mut *pending);
+            data.extend_from_slice(buf);
+            data
+        };
+
+        while let Some(pos) = data.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = data.drain(..=pos).collect();
+            let line = line.strip_suffix(b"\n").unwrap_or(&line);
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            self.tmuxcc_server_output(line);
+        }
+        *self.tmux_output_buf.lock().expect("tmux buffer lock") = data;
+    }
+
+    /// Port of Go `tmuxccServerOutput`.
+    fn tmuxcc_server_output(&self, line: &[u8]) {
+        use crate::tmuxcc::OutputFrame;
+
+        match crate::tmuxcc::classify_output_line(line, &self.tmux_pane_id) {
+            OutputFrame::Begin(frame) => {
+                *self.tmux_begin_buf.lock().expect("tmux begin lock") = Some(frame);
+            }
+            OutputFrame::End(frame) => {
+                let has_begin = self
+                    .tmux_begin_buf
+                    .lock()
+                    .map(|begin| begin.is_some())
+                    .unwrap_or(false);
+                // Go checks the ack before clearing `tmuxBeginBuffer`.
+                if has_begin && self.is_ack_for_transfer(&frame) {
+                    *self.tmux_begin_buf.lock().expect("tmux begin lock") = None;
+                    return;
+                }
+                let begin = self.tmux_begin_buf.lock().expect("tmux begin lock").take();
+                let mut data = begin.unwrap_or_default();
+                if !data.is_empty() {
+                    data.push(b'\n');
+                }
+                data.extend_from_slice(&frame);
+                data.push(b'\n');
+                let data = crate::tracelog::write_log(&data, "totcli");
+                let _ = std::io::stdout().write_all(&data);
+                let _ = std::io::stdout().flush();
+            }
+            OutputFrame::Data(chunk) => {
+                if self.control.is_stopped() {
+                    return;
+                }
+                let _ = crate::tracelog::write_log(&chunk, "rctbuf");
+                self.buffer.add_buffer(chunk);
+                self.last_input_time.store(now_millis(), Ordering::SeqCst);
+            }
+            OutputFrame::Other => {
+                if line.is_empty() {
+                    return;
+                }
+                let mut data = line.to_vec();
+                data.push(b'\n');
+                let data = crate::tracelog::write_log(&data, "totcli");
+                let _ = std::io::stdout().write_all(&data);
+                let _ = std::io::stdout().flush();
+            }
+        }
+    }
+
+    /// Port of Go `isAckForTransfer`: the `%end` flag bit 0 marks a client input
+    /// ack, and only acks we are waiting for count.
+    fn is_ack_for_transfer(&self, frame: &[u8]) -> bool {
+        let parts: Vec<&[u8]> = frame
+            .split(|&b| b == b' ')
+            .filter(|p| !p.is_empty())
+            .collect();
+        let flag = match parts.len() {
+            3 => 1u64,
+            n if n > 3 => match std::str::from_utf8(parts[3])
+                .ok()
+                .and_then(|text| text.parse::<u64>().ok())
+            {
+                Some(flag) => flag,
+                None => return false,
+            },
+            _ => return false,
+        };
+        if flag & 1 == 0 {
+            return false;
+        }
+        self.tmux_pending_acks
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |acks| {
+                (acks > 0).then(|| acks - 1)
+            })
+            .is_ok()
     }
 
     /// Port of Go `sendLine`: `#<typ>:<buf><newline>`.

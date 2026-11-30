@@ -12,6 +12,7 @@ pub mod progress;
 pub mod proto;
 pub mod pty;
 pub mod relay;
+pub mod tmux;
 pub mod tmuxcc;
 pub mod tracelog;
 pub mod version;

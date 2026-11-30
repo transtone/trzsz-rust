@@ -225,6 +225,89 @@ pub fn unescape_tmux_output(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// One line of a tmux control mode stream, classified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutputFrame {
+    /// `%output %<pane> <escaped>` for our own pane, already unescaped.
+    Data(Vec<u8>),
+    /// `%begin <...>`: has to be paired with the following `%end`.
+    Begin(Vec<u8>),
+    /// `%end <...>` / `%error <...>`.
+    End(Vec<u8>),
+    /// Any other command or another pane's output.
+    Other,
+}
+
+/// Port of Go `tmuxccServerOutput`'s per-line classification.
+pub fn classify_output_line(line: &[u8], pane_id: &str) -> OutputFrame {
+    if line.is_empty() {
+        return OutputFrame::Other;
+    }
+    if line.starts_with(b"%begin ") {
+        return OutputFrame::Begin(line.to_vec());
+    }
+    if line.starts_with(b"%end ") || line.starts_with(b"%error ") {
+        return OutputFrame::End(line.to_vec());
+    }
+
+    let extended = line.starts_with(b"%extended-output ");
+    let output = if line.starts_with(b"%output ") {
+        &line[b"%output ".len()..]
+    } else if extended {
+        &line[b"%extended-output ".len()..]
+    } else {
+        return OutputFrame::Other;
+    };
+    if pane_id.is_empty() || !output.starts_with(pane_id.as_bytes()) {
+        return OutputFrame::Other;
+    }
+    let mut rest = &output[pane_id.len()..];
+    if extended {
+        // `%extended-output %1 <age> : <data>`
+        if let Some(pos) = rest.iter().position(|&b| b == b':') {
+            rest = &rest[(pos + 2).min(rest.len())..];
+        }
+    } else if let Some(stripped) = rest.strip_prefix(b" ") {
+        rest = stripped;
+    }
+    OutputFrame::Data(unescape_tmux_output(rest))
+}
+
+/// Port of Go `tmuxccClientCommand` for our own pane: pull the typed bytes out
+/// of a `send` command. Returns the input and whether the command was ours.
+pub fn client_command_input(cmd: &[u8], pane_id: &str, prompt_input: bool) -> (Vec<u8>, bool) {
+    let Some(rest) = cmd.strip_prefix(b"send ") else {
+        return (Vec::new(), false);
+    };
+    let Some(pos) = rest.iter().position(|&b| b == b' ') else {
+        return (Vec::new(), false);
+    };
+    let flags = &rest[..pos];
+    let payload = &rest[pos..];
+    let payload = payload.strip_prefix(b" ").unwrap_or(payload);
+    if !payload.starts_with(pane_id.as_bytes()) {
+        return (Vec::new(), false);
+    }
+    if !prompt_input {
+        return (Vec::new(), true);
+    }
+    let data = &payload[pane_id.len()..];
+    let data = data.strip_prefix(b" ").unwrap_or(data);
+    if flags == b"-lt" {
+        return (data.to_vec(), true);
+    }
+    let mut input = Vec::new();
+    for field in data.split(|&b| b == b' ').filter(|f| !f.is_empty()) {
+        if let Some(hex) = field.strip_prefix(b"0x")
+            && let Ok(text) = std::str::from_utf8(hex)
+            && let Ok(value) = u8::from_str_radix(text, 16)
+        {
+            input.push(value);
+        }
+    }
+    (input, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,5 +397,49 @@ mod tests {
         assert_eq!(unescape_tmux_output(b"a\x01b"), b"ab");
         // invalid octal is rejected
         assert_eq!(unescape_tmux_output(b"ok\\09"), b"ok");
+    }
+
+    #[test]
+    fn classifies_control_mode_lines() {
+        // Our pane: unescaped and ready for the buffer.
+        assert_eq!(
+            classify_output_line(b"%output %3 \\033[1mhi", "%3"),
+            OutputFrame::Data(b"\x1b[1mhi".to_vec())
+        );
+        // Another pane: forwarded to the terminal untouched.
+        assert_eq!(
+            classify_output_line(b"%output %9 hi", "%3"),
+            OutputFrame::Other
+        );
+        // Acks and unpaired begins are paired by the transfer.
+        assert!(matches!(
+            classify_output_line(b"%begin 1700000000 12 1", "%3"),
+            OutputFrame::Begin(_)
+        ));
+        assert!(matches!(
+            classify_output_line(b"%end 1700000000 12 1", "%3"),
+            OutputFrame::End(_)
+        ));
+        // Extended output carries an age before the colon.
+        assert_eq!(
+            classify_output_line(b"%extended-output %3 0 : ab", "%3"),
+            OutputFrame::Data(b"ab".to_vec())
+        );
+    }
+
+    #[test]
+    fn extracts_client_input_from_send_commands() {
+        let (input, ours) = client_command_input(b"send -lt %3 hi", "%3", true);
+        assert!(ours);
+        assert_eq!(input, b"hi");
+        let (input, ours) = client_command_input(b"send -t %3 0x1b 0x5b 0x41", "%3", true);
+        assert!(ours);
+        assert_eq!(input, b"\x1b[A");
+        let (_input, ours) = client_command_input(b"send -lt %9 hi", "%3", true);
+        assert!(!ours);
+        // Without a prompt the keystrokes are dropped but still ours.
+        let (input, ours) = client_command_input(b"send -lt %3 hi", "%3", false);
+        assert!(ours);
+        assert!(input.is_empty());
     }
 }

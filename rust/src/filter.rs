@@ -239,6 +239,10 @@ impl TrzszFilter {
                 let mut transfer =
                     Transfer::new(Box::new(SharedPtyWriter(Arc::clone(&self.server_in))));
                 transfer.prompt_ask_stop = should_ask_before_stop(&trigger.version);
+                // Go `tmuxccWriteAll` framing when the trigger came wrapped.
+                if !trigger.tmux_pane_id.is_empty() {
+                    transfer.set_tmux_pane_id(trigger.tmux_pane_id.clone());
+                }
                 let control = transfer.control();
                 control.set_prompt_output(Box::new(std::io::stdout()));
                 *self.active_control.lock().expect("control lock") = Some(control);
@@ -635,6 +639,21 @@ mod tests {
         assert!(text.contains("trz\r"), "upload command missing: {text:?}");
         assert!(!text.contains("dropped.txt"), "path leaked to the server");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn control_mode_trigger_carries_the_pane() {
+        let output = b"%output %7 ::TRZSZ:TRANSFER:S:1.2.0:1680000000000:0\r\n";
+        let (prefix, pane) = crate::wrapper::tmux_control_prefix(output).expect("tmux prefix");
+        assert_eq!(prefix, "%output %7 ");
+        assert_eq!(pane, "%7");
+        let trigger = crate::wrapper::parse_trigger(output).expect("trigger");
+        assert_eq!(trigger.tmux_pane_id, "%7");
+        assert_eq!(trigger.mode, 'S');
+        // A plain trigger has no tmux wrapper.
+        let plain =
+            crate::wrapper::parse_trigger(b"\x1b[s::TRZSZ:TRANSFER:R:1.2.0:1680000000000:0\r\n");
+        assert_eq!(plain.unwrap().tmux_pane_id, "");
     }
 
     #[test]
