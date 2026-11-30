@@ -14,9 +14,8 @@ _想了解 `trzsz ( trz / tsz )` 是什么、用起来什么感觉，请看
 从源码构建（Rust 1.85+）：
 
 ```sh
-cd rust
 cargo build --release
-# rust/target/release/{trz,tsz,trzsz}
+# target/release/{trz,tsz,trzsz}
 ```
 
 Linux（glibc / musl）、macOS、Windows、FreeBSD 的预编译包由
@@ -49,11 +48,11 @@ trz                  # 上传
 - 进度条、OSC52 剪贴板、拖拽上传
 - `tmux` 普通模式与 `tmux -CC`（控制模式）
 - 可嵌入的 `TrzszFilter`，便于自己写 ssh 客户端（见
-  [rust/examples/ssh_client.rs](rust/examples/ssh_client.rs)）
+  [examples/ssh_client.rs](examples/ssh_client.rs)）
 
 ### 文档
 
-- [rust/README.md](rust/README.md) —— 构建、库 API、环境变量、测试
+- [DEVELOPMENT.md](DEVELOPMENT.md) —— 构建、库 API、环境变量、测试
 - [RUST_PORT_PLAN.md](RUST_PORT_PLAN.md) —— 设计决策、协议对齐说明、已知偏差
 
 ### 许可证

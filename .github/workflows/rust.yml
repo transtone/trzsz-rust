@@ -3,11 +3,8 @@ on: [push, pull_request]
 jobs:
   rust-test-on-linux:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: rust
     steps:
-      - name: Checkout trzsz-go
+      - name: Checkout trzsz
         uses: actions/checkout@v6
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -15,8 +12,6 @@ jobs:
           components: rustfmt, clippy
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
       - name: cargo fmt
         run: cargo fmt --check
       - name: cargo clippy
@@ -27,11 +22,8 @@ jobs:
         run: cargo build --release
   rust-test-on-macos:
     runs-on: macos-latest
-    defaults:
-      run:
-        working-directory: rust
     steps:
-      - name: Checkout trzsz-go
+      - name: Checkout trzsz
         uses: actions/checkout@v6
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -39,8 +31,6 @@ jobs:
           components: rustfmt, clippy
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
       - name: cargo fmt
         run: cargo fmt --check
       - name: cargo clippy
@@ -51,11 +41,8 @@ jobs:
         run: cargo build --release
   rust-test-on-windows:
     runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: rust
     steps:
-      - name: Checkout trzsz-go
+      - name: Checkout trzsz
         uses: actions/checkout@v6
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -63,8 +50,6 @@ jobs:
           components: rustfmt, clippy
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
       - name: cargo fmt
         run: cargo fmt --check
       - name: cargo clippy
@@ -75,11 +60,8 @@ jobs:
         run: cargo build --release
   rust-freebsd-check:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: rust
     steps:
-      - name: Checkout trzsz-go
+      - name: Checkout trzsz
         uses: actions/checkout@v6
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -87,7 +69,5 @@ jobs:
           targets: x86_64-unknown-freebsd
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
       - name: cargo check for FreeBSD
         run: cargo check --target x86_64-unknown-freebsd

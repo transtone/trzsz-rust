@@ -8,7 +8,6 @@ be mixed with them on either end. Nothing here needs a Go toolchain.
 ## Build
 
 ```bash
-cd rust
 cargo build --release
 # target/release/{trz,tsz,trzsz}
 ```
@@ -52,7 +51,7 @@ Options: `trzsz [-h] [-v] [-r] [-t] [-d] [-z] [-o] command line`, plus `trz` /
 | tmux normal mode / `tmux -CC` framing | ported, unit tested; a live `tmux -CC` session is the remaining check |
 | Relay (`-r`) with standby reset and tunnel | ported, tunnel tested over loopback |
 
-Protocol notes and known deviations are listed in `../RUST_PORT_PLAN.md` §9.
+Protocol notes and known deviations are listed in `RUST_PORT_PLAN.md` §9.
 
 ## Library use
 

@@ -38,7 +38,7 @@ jobs:
             archive: tar.gz
             cross: true
     steps:
-      - name: Checkout trzsz-go
+      - name: Checkout trzsz
         uses: actions/checkout@v6
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -49,11 +49,9 @@ jobs:
         run: cargo install cross --git https://github.com/cross-rs/cross
       - name: Build (cross)
         if: matrix.cross
-        working-directory: rust
         run: cross build --release --target ${{ matrix.target }}
       - name: Build (native)
         if: ${{ !matrix.cross }}
-        working-directory: rust
         run: cargo build --release --target ${{ matrix.target }}
       - name: Package
         shell: bash
@@ -64,9 +62,9 @@ jobs:
           ext=""
           if [[ "${{ matrix.target }}" == *windows* ]]; then ext=".exe"; fi
           for bin in trz tsz trzsz; do
-            cp "rust/target/${{ matrix.target }}/release/${bin}${ext}" "dist/${name}/"
+            cp "target/${{ matrix.target }}/release/${bin}${ext}" "dist/${name}/"
           done
-          cp rust/README.md "dist/${name}/"
+          cp README.md "dist/${name}/"
           cd dist
           if [[ "${{ matrix.archive }}" == "zip" ]]; then
             7z a "${name}.zip" "${name}"

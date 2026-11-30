@@ -1,6 +1,6 @@
 # trzsz-go → Rust 迁移计划
 
-> 本分支（`rust`）已**不再包含 Go 代码**：`cmd/`、`trzsz/`、`go.mod`、`Makefile`、`.goreleaser.yaml`、`debian/`、Go 的 CI workflow 均已删除，仓库根只剩 `rust/`、文档与 Rust 的 publish workflow。Go 实现在其他分支保留。本文档保留为迁移档案：文中出现的 Go 文件/函数名仅作来源对照，**不构成任何构建或测试依赖**。
+> 本分支（`rust`）已**不再包含 Go 代码**：`cmd/`、`trzsz/`、`go.mod`、`Makefile`、`.goreleaser.yaml`、`debian/`、Go 的 CI workflow 均已删除，仓库根就是 Rust 工程（`src/`、`tests/`、`examples/`、`Cargo.toml`）加文档与 publish workflow。Go 实现在其他分支保留。本文档保留为迁移档案：文中出现的 Go 文件/函数名仅作来源对照，**不构成任何构建或测试依赖**。
 
 状态：已定稿范围 —— **与 Go 版本功能完全一致**（含平台矩阵、参数、交互行为、库嵌入能力），不做功能增删、不做协议改动。`../rzsz` 仅作协议参考，不引代码、不作依赖。目标：新增 `rust` 分支，用 Rust 1:1 重实现 `trz` / `tsz` / `trzsz`，Go 版本作为 oracle 保留到 P4 结束。
 
@@ -37,12 +37,11 @@
 git switch -c rust          # 从 main 切出，Go 代码不动
 ```
 
-布局（**单 crate，非 workspace**，YAGNI）：
+布局（**单 crate，非 workspace**，YAGNI，直接位于仓库根）：
 
 ```
-rust/
-  Cargo.toml            # lib + [[bin]] trz / tsz / trzsz
-  src/
+Cargo.toml            # lib + [[bin]] trz / tsz / trzsz
+src/
     lib.rs
     proto/{mod,transfer,pipeline,buffer,escape,append,archive,encoding,error}.rs
     detector.rs         # comm.go 的 trzszDetector / trigger 重写逻辑
@@ -65,8 +64,8 @@ rust/
 ## 3. 阶段计划（每阶段必须“可运行 + 可验收”）
 
 ### P0 脚手架（≈0.5 人日）
-- `rust/` 骨架、`cargo fmt/clippy` 零告警基线、`.github/workflows/rust.yml`（linux/macos/windows 三平台 build+test）。
-- `rust/src/version.rs` 对齐 `trzsz/version.go`（当前 `1.2.0`）。
+- 仓库根即 crate 骨架（`src/`、`tests/`、`examples/`、`Cargo.toml`）、`cargo fmt/clippy` 零告警基线、`.github/workflows/rust.yml`（linux/macos/windows 三平台 build+test）。
+- `src/version.rs` 对齐 `trzsz/version.go`（当前 `1.2.0`）。
 - 验收：`cargo build --release` 产出三个同名二进制，`trz --version` 输出格式与 Go 一致（`trz (trzsz) go ...` → `trz (trzsz) rs ...`，版本号后缀待定）。
 
 ### P1 协议核心 + 最小 `trz`/`tsz`（≈2-3 人日）—— 第一条竖切
@@ -96,7 +95,7 @@ rust/
 
 ### P5 打包 / 文档 / 退役 Go（≈2 人日）
 - 交叉构建（`cargo-dist` 或 `cargo-zigbuild`）对齐 `.goreleaser.yaml` 的目标矩阵；debian/ 打包脚本适配。
-- README/README.cn 的安装段落新增 Rust 版；`rust/PUBLISHING.md` 参考 `../rzsz/PUBLISHING.md`。
+- README/README.cn 的安装段落新增 Rust 版；`PUBLISHING.md` 参考 `../rzsz/PUBLISHING.md`。
 - 决策：Go 代码保留（双实现）还是删除。
 
 合计 **≈15-19 人日**（单人、熟悉 Go 侧语义的前提下）。
@@ -146,8 +145,8 @@ rust/
 ## 6. 测试与验收策略
 
 1. **对拍移植（主力）**：Go 12 个 `*_test.go` 逐文件翻成 Rust 测试，测试数据原样保留（`buffer_test.go` 的 `readLine` 垃圾/超时用例、`drag_test.go` 的 Windows 路径串、`progress_test.go` 的宽度计算、`pipeline_test.go` 的 mock 通道）。
-2. **协议一致性**：新增 `rust/tests/conformance.rs` —— 用固定字节序列断言 `#TYPE:` 行、base64 分组、触发串正则等价、hello 常量。
-3. **互操作矩阵**：CI 里 Docker 起 Go 二进制与 Rust 二进制互传；脚本 `rust/tests/interop.sh` 继承 `../rzsz/tests/interop.sh` 思路。
+2. **协议一致性**：新增 `tests/conformance.rs` —— 用固定字节序列断言 `#TYPE:` 行、base64 分组、触发串正则等价、hello 常量。
+3. **互操作矩阵**：CI 里 Docker 起 Go 二进制与 Rust 二进制互传；脚本 `tests/interop.sh` 继承 `../rzsz/tests/interop.sh` 思路。
 4. **pty e2e**：`portable-pty` 起 shell，驱动 `tsz`/`trz` 自动确认（对端 `-y`、`-q`），断言落盘文件 md5。
 5. **Windows 专项**：GitHub Actions `windows-latest` 跑 ConPTY、`readLineOnWindows`、拖拽路径解析；这些问题只能在真机发现。
 
@@ -193,7 +192,7 @@ rust/
 | WP5 | `checkTmux`、状态栏 interval 保/还原、`%output`/`%begin%end` 帧、`send -lt/-t` 写出、ack 匹配 | `comm.go`、`tmuxcc.go` |
 | WP6 | relay 状态机（Standby/Handshaking/Transferring）、`resetToStandby`、tunnel hello + 双向管道、`SetTransferStateCallback` | `relay.go` |
 | WP7 | 可嵌入 `TrzszFilter`（全套 `Set*`/`UploadFiles`/`Stop`/`Close`）、`examples/ssh_client.rs` | `filter.go`、`examples/ssh_client.go` |
-| WP8 | CI 三平台 `--all-targets` + Go 互操作 job + FreeBSD check、release 矩阵、`rust/README.md` | `.github/workflows`、文档 |
+| WP8 | CI 三平台 `--all-targets` + Go 互操作 job + FreeBSD check、release 矩阵、`DEVELOPMENT.md` | `.github/workflows`、文档 |
 
 实测统计（2026-11）：**141 个测试**（138 通过 + 3 ignored，仅 Windows 下跳过 `cygpath` stub 与 pty e2e）、`10.7k 行`src/` + `2.1k 行`tests/`、release 二进制不变。
 
@@ -299,7 +298,7 @@ rust/
 #### WP8 平台矩阵与打包（2 人日，需 CI/多机）
 - CI：Linux/macOS/Windows 三平台跑 `cargo fmt --check` + `clippy -D warnings` + `cargo test --all-targets` + release 构建；额外一个 FreeBSD `cargo check` job。**不引入 Go 工具链。**
 - 交叉构建：`.github/workflows/rust-release.yml` 用 `cross` 覆盖 linux(gnu/musl)/darwin/windows/freebsd 的 x86_64 与 aarch64。
-- 文档：`rust/README.md` + 主 README 安装段，`-z`/relay 的已知限制。
+- 文档：`DEVELOPMENT.md` + 主 README 安装段，`-z`/relay 的已知限制。
 - 验收：release 产物三平台可跑 `--version`；CLI 级互操作矩阵（单文件 / 目录 / 续传 / 大文件）在 `cargo test --all-targets` 内自闭环。
 
 ### 10.3 时间线（顺序执行）
@@ -324,5 +323,5 @@ rust/
 - 第 9 节“未完成/待环境验证”只剩环境依赖项（真 tmux / lrzsz / 真 SSH 跳板 / 真拖拽），代码侧均已落地且单测覆盖。
 - 互操作矩阵：`tests/interop_*.rs` 以**本仓 `trz` / `tsz` 二进制**为服务端，覆盖单文件 / 目录 / 续传 / 大文件流式，全部在 `cargo test --all-targets` 内自动运行。
 - `tmux -CC`、`-z`、拖拽：帧级/字节级自动化已就位（`tests/tmux_cc.rs`、`zmodem_pump` 单测、`filter::tests::dropped_path_triggers_an_upload`），真机手测清单见第 9 节。
-- 库 API 有 `examples/ssh_client.rs` 与 `rust/README.md`。
+- 库 API 有 `examples/ssh_client.rs` 与 `DEVELOPMENT.md`。
 - 三平台 release 产物（`.github/workflows/rust-release.yml`）+ FreeBSD `cargo check`（`rust.yml`）。

@@ -137,7 +137,12 @@ pub fn run_dialog(dialog: Dialog) -> Option<Vec<String>> {
         return None;
     }
     let (program, args) = dialog_argv(dialog)?;
-    let output = std::process::Command::new(&program).args(&args).output();
+    run_dialog_command(&program, &args)
+}
+
+/// Runs one picker command and parses its output (testable without a GUI).
+pub fn run_dialog_command(program: &str, args: &[String]) -> Option<Vec<String>> {
+    let output = std::process::Command::new(program).args(args).output();
     let Ok(output) = output else {
         return None;
     };
@@ -172,10 +177,9 @@ mod tests {
         assert!(parse_paths("  \n\r\n").is_empty());
     }
 
-    /// The test hook replaces the whole command line, so the parsing and the
-    /// process plumbing are covered without a GUI.
+    /// The picker command is plumbing, not GUI: a stub command covers it.
     #[test]
-    fn runs_the_overridden_command() {
+    fn runs_the_picker_command_and_parses_output() {
         let (program, args) = if cfg!(windows) {
             (
                 "cmd",
@@ -187,27 +191,46 @@ mod tests {
                 vec!["-c".to_string(), "echo /picked/file.txt".to_string()],
             )
         };
-        let command_line = format!("{program} {}", args.join(" "));
-        // SAFETY: single-threaded test, and the variable is removed right after.
-        unsafe { std::env::set_var("TRZSZ_DIALOG_CMD", &command_line) };
-        let chosen = run_dialog(Dialog::DownloadDir);
-        unsafe { std::env::remove_var("TRZSZ_DIALOG_CMD") };
-        let chosen = chosen.expect("dialog output");
+        let chosen = run_dialog_command(program, &args).expect("dialog output");
         assert!(chosen[0].contains("picked"), "{chosen:?}");
     }
 
     #[test]
     fn missing_picker_is_not_an_error() {
-        // SAFETY: single-threaded test, and the variable is removed right after.
-        unsafe { std::env::set_var("TRZSZ_DIALOG_CMD", "definitely-not-a-real-picker") };
-        let chosen = run_dialog(Dialog::DownloadDir);
-        unsafe { std::env::remove_var("TRZSZ_DIALOG_CMD") };
-        assert!(chosen.is_none());
+        assert!(run_dialog_command("definitely-not-a-real-picker", &[]).is_none());
     }
+
+    /// A cancelled picker (non-zero exit) is reported as `None`.
+    #[test]
+    fn cancelled_picker_returns_none() {
+        let args = if cfg!(windows) {
+            vec!["/c".to_string(), "exit 1".to_string()]
+        } else {
+            vec!["-c".to_string(), "exit 1".to_string()]
+        };
+        let program = if cfg!(windows) { "cmd" } else { "sh" };
+        assert!(run_dialog_command(program, &args).is_none());
+    }
+
+    /// The override hook replaces the whole command line.
+    #[test]
+    fn command_line_override_is_honoured() {
+        // SAFETY: the chooser tests are serialised through CHOOSER_LOCK, and the
+        // variable is removed before the guard is released.
+        let _guard = CHOOSER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("TRZSZ_DIALOG_CMD", "my-picker --flag") };
+        let (program, args) = dialog_argv(Dialog::DownloadDir).expect("argv");
+        unsafe { std::env::remove_var("TRZSZ_DIALOG_CMD") };
+        assert_eq!(program, "my-picker");
+        assert_eq!(args, vec!["--flag".to_string()]);
+    }
+
+    static CHOOSER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn platform_argv_is_shaped_per_platform() {
-        // SAFETY: single-threaded test, and the variable is removed right after.
+        let _guard = CHOOSER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: guarded by CHOOSER_LOCK.
         unsafe { std::env::remove_var("TRZSZ_DIALOG_CMD") };
         let (program, args) = dialog_argv(Dialog::UploadFiles { directory: true }).expect("argv");
         if cfg!(windows) {

@@ -15,9 +15,8 @@ _Please check [https://trzsz.github.io](https://trzsz.github.io) for what
 Build from source (Rust 1.85+):
 
 ```sh
-cd rust
 cargo build --release
-# rust/target/release/{trz,tsz,trzsz}
+# target/release/{trz,tsz,trzsz}
 ```
 
 Prebuilt release archives for Linux (glibc / musl), macOS, Windows and FreeBSD
@@ -51,11 +50,11 @@ clipboard, `-r` relay).
 - Progress bar, OSC52 clipboard, drag & drop uploads
 - `tmux` normal mode and `tmux -CC` (control mode) support
 - Embeddable `TrzszFilter` for your own ssh client (see
-  [rust/examples/ssh_client.rs](rust/examples/ssh_client.rs))
+  [examples/ssh_client.rs](examples/ssh_client.rs))
 
 ### Documents
 
-- [rust/README.md](rust/README.md) – build, API, environment variables, tests
+- [DEVELOPMENT.md](DEVELOPMENT.md) – build, API, environment variables, tests
 - [RUST_PORT_PLAN.md](RUST_PORT_PLAN.md) – design decisions, protocol parity
   notes and known deviations
 
