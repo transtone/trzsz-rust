@@ -77,6 +77,11 @@ impl TrzszBuffer {
         let _ = self.stop_tx.try_send(());
     }
 
+    /// Clone of the stop channel, for stop handles held by other threads.
+    pub fn stop_sender(&self) -> Sender<()> {
+        self.stop_tx.clone()
+    }
+
     /// Port of Go `drainBuffer`.
     pub fn drain_buffer(&mut self) {
         while self.buf_rx.try_recv().is_ok() {}

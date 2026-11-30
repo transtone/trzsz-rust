@@ -173,6 +173,11 @@ pub fn run_client(
 
 /// Port of Go `TrzszMain` for the wrapper (`trzsz.go` + `filter.go`).
 pub fn trzsz_main(args: TrzszArgs) -> i32 {
+    // Go `options.DetectTraceLog`: arm the in-band `<ENABLE_TRZSZ_TRACE_LOG>`
+    // detector; the log itself starts when the server sends that token.
+    if args.tracelog {
+        crate::tracelog::global().arm();
+    }
     // Go `filter.readTrzszConfig()`: `~/.trzsz.conf` supplies default paths and
     // the progress colours; explicit settings win over the file.
     let (config, warnings) = read_trzsz_config();
@@ -296,7 +301,8 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
             continue;
         }
 
-        let _ = stdout.write_all(chunk);
+        let out = crate::tracelog::write_log(chunk, "svrout");
+        let _ = stdout.write_all(&out);
         let _ = stdout.flush();
 
         tail.extend_from_slice(chunk);
@@ -324,8 +330,9 @@ fn spawn_stdin_pump(writer: Arc<Mutex<Box<dyn Write + Send>>>) {
             match stdin.read(&mut buf) {
                 Ok(0) | Err(_) => return,
                 Ok(n) => {
+                    let buf = crate::tracelog::write_log(&buf[..n], "stdin");
                     let mut writer = writer.lock().expect("pty writer lock");
-                    if writer.write_all(&buf[..n]).is_err() {
+                    if writer.write_all(&buf).is_err() {
                         return;
                     }
                     let _ = writer.flush();

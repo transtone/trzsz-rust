@@ -12,6 +12,7 @@ use super::archive::{ArchiveReader, RecvTarget, SendSource};
 use super::error::TrzszError;
 use super::escape::{escape_data, unescape_data};
 use super::source_file::TargetFile;
+#[allow(unused_imports)]
 use super::transfer::{PROTOCOL_VERSION3, Transfer};
 
 const CHUNK_SIZE: usize = 32 * 1024;
@@ -145,7 +146,15 @@ impl Transfer {
 
     /// Port of Go `pipelineRecvCurrentAck`.
     fn recv_current_ack(&mut self) -> Result<(i64, i64), TrzszError> {
-        let resp = self.recv_check("SUCC", false, self.get_new_timeout())?;
+        let resp = loop {
+            self.wait_while_pausing()?;
+            let resp = self.recv_check("SUCC", false, self.get_new_timeout())?;
+            if resp == "=" {
+                // Go `recvCheckV2`: the peer is paused, keep reading.
+                continue;
+            }
+            break resp;
+        };
         let mut tokens = resp.split('/');
         let (Some(length), Some(step), None) = (tokens.next(), tokens.next(), tokens.next()) else {
             return Err(TrzszError::simple(format!(
@@ -181,6 +190,7 @@ impl Transfer {
     }
 
     fn send_chunk(&mut self, data: &[u8]) -> Result<(), TrzszError> {
+        self.check_stop_and_pause("DATA")?;
         let (len, buf) = self.encode_chunk(data);
         self.write_all(&buf)?;
         let (ack_len, step) = self.recv_current_ack()?;
@@ -395,35 +405,59 @@ impl Transfer {
     }
 
     fn send_chunk_ack_with_step(&mut self, len: &str, step: i64) -> Result<(), TrzszError> {
+        self.check_stop_and_pause("SUCC")?;
         self.write_all(format!("#SUCC:{len}/{step}{}", self.config.newline).as_bytes())
     }
 
     fn recv_data_chunk(&mut self) -> Result<RecvChunk, TrzszError> {
         let timeout = self.get_new_timeout();
-        if self.config.binary {
-            let len = self.recv_integer("DATA", false, timeout)?;
-            if len == 0 {
+        loop {
+            self.wait_while_pausing()?;
+            if self.config.binary {
+                let payload = self.recv_check("DATA", false, timeout)?;
+                if payload == "=" {
+                    continue;
+                }
+                let len: i64 = payload.parse().map_err(|e| {
+                    TrzszError::simple(format!("Parse int from {payload} error: {e}"))
+                })?;
+                if len == 0 {
+                    return Ok(RecvChunk {
+                        data: Vec::new(),
+                        encoded_len: "0".to_string(),
+                    });
+                }
+                let data = match self.buffer.read_binary(len as usize, timeout) {
+                    Ok(data) => data,
+                    Err(err) => {
+                        self.check_stop()?;
+                        return Err(err);
+                    }
+                };
                 return Ok(RecvChunk {
-                    data: Vec::new(),
-                    encoded_len: "0".to_string(),
+                    data,
+                    encoded_len: len.to_string(),
                 });
             }
-            let data = match self.buffer.read_binary(len as usize, timeout) {
-                Ok(data) => data,
-                Err(err) => {
-                    self.check_stop()?;
-                    return Err(err);
-                }
-            };
-            Ok(RecvChunk {
-                data,
-                encoded_len: len.to_string(),
-            })
-        } else {
             let data = self.recv_check("DATA", false, timeout)?.into_bytes();
+            if data == b"=" {
+                continue;
+            }
             let encoded_len = data.len().to_string();
-            Ok(RecvChunk { data, encoded_len })
+            return Ok(RecvChunk { data, encoded_len });
         }
+    }
+
+    /// Port of Go `recvCheckV2`'s pause loop.
+    fn wait_while_pausing(&self) -> Result<(), TrzszError> {
+        if self.config.protocol < PROTOCOL_VERSION3 {
+            return Ok(());
+        }
+        while self.is_pausing() {
+            self.check_stop()?;
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Ok(())
     }
 
     /// Port of Go `sendFileNameV3`.

@@ -216,8 +216,8 @@ impl Default for TransferConfig {
 pub struct Transfer {
     pub(crate) buffer: TrzszBuffer,
     pub(crate) writer: Box<dyn Write + Send>,
-    pub(crate) stopped: AtomicBool,
-    pub(crate) stop_and_delete: AtomicBool,
+    pub(crate) stopped: std::sync::Arc<AtomicBool>,
+    pub(crate) stop_and_delete: std::sync::Arc<AtomicBool>,
     pub(crate) last_input_time: AtomicI64,
     pub(crate) clean_timeout: Duration,
     pub(crate) last_chunk_times: [Duration; LAST_CHUNK_TIME_COUNT],
@@ -229,6 +229,9 @@ pub struct Transfer {
     pub(crate) tunnel_rx: Option<crossbeam_channel::Receiver<std::net::TcpStream>>,
     pub(crate) tunnel_stream: Option<std::net::TcpStream>,
     pub(crate) progress: Option<Box<dyn Progress>>,
+    pub(crate) pausing: std::sync::Arc<AtomicBool>,
+    pub(crate) pause_idx: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    pub(crate) pause_begin_time: AtomicI64,
     #[allow(dead_code)] // read by the P2 resume path (Go `sendPrefixHash`)
     pub(crate) file_name_map: HashMap<usize, String>,
     pub(crate) created_files: Vec<PathBuf>,
@@ -239,8 +242,8 @@ impl Transfer {
         Self {
             buffer: TrzszBuffer::new(),
             writer,
-            stopped: AtomicBool::new(false),
-            stop_and_delete: AtomicBool::new(false),
+            stopped: std::sync::Arc::new(AtomicBool::new(false)),
+            stop_and_delete: std::sync::Arc::new(AtomicBool::new(false)),
             last_input_time: AtomicI64::new(now_millis()),
             clean_timeout: Duration::from_millis(100),
             last_chunk_times: [Duration::ZERO; LAST_CHUNK_TIME_COUNT],
@@ -252,6 +255,9 @@ impl Transfer {
             tunnel_rx: None,
             tunnel_stream: None,
             progress: None,
+            pausing: std::sync::Arc::new(AtomicBool::new(false)),
+            pause_idx: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            pause_begin_time: AtomicI64::new(0),
             file_name_map: HashMap::new(),
             created_files: Vec::new(),
         }
@@ -414,6 +420,66 @@ impl Transfer {
         self.progress.as_mut()
     }
 
+    /// Port of Go `pauseTransferringFiles`.
+    pub fn pause_transferring_files(&self) {
+        if self.pausing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.pause_idx.fetch_add(1, Ordering::SeqCst);
+        let _ = self.pause_begin_time.compare_exchange(
+            0,
+            now_millis(),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+
+    /// Port of Go `resumeTransferringFiles`.
+    pub fn resume_transferring_files(&self) {
+        self.pause_begin_time.store(0, Ordering::SeqCst);
+        self.buffer.set_new_timeout(self.get_new_timeout());
+        self.pausing.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_pausing(&self) -> bool {
+        self.pausing.load(Ordering::SeqCst)
+    }
+
+    pub fn pause_idx(&self) -> u32 {
+        self.pause_idx.load(Ordering::SeqCst)
+    }
+
+    /// Lets another thread pause / resume an in-flight transfer.
+    pub fn pause_handle(&self) -> PauseHandle {
+        PauseHandle {
+            pausing: std::sync::Arc::clone(&self.pausing),
+            pause_idx: std::sync::Arc::clone(&self.pause_idx),
+        }
+    }
+
+    /// Lets a signal handler stop an in-flight transfer.
+    pub fn stop_handle(&self) -> StopHandle {
+        StopHandle {
+            stopped: std::sync::Arc::clone(&self.stopped),
+            stop_and_delete: std::sync::Arc::clone(&self.stop_and_delete),
+            stop_tx: self.buffer.stop_sender(),
+        }
+    }
+
+    /// Port of Go `checkStopAndPause`: while paused, tell the peer that we are
+    /// paused (the `TYPE:=` line) so it keeps waiting instead of timing out.
+    pub(crate) fn check_stop_and_pause(&mut self, typ: &str) -> Result<(), TrzszError> {
+        if self.config.protocol >= PROTOCOL_VERSION3 {
+            while self.pausing.load(Ordering::SeqCst) {
+                self.check_stop()?;
+                let line = format!("#{typ}:={}", self.config.newline);
+                self.write_all(line.as_bytes())?;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        self.check_stop()
+    }
+
     /// Port of Go `serverExit`.
     pub fn server_exit(&mut self, msg: &str) {
         self.clean_input(Duration::from_millis(500));
@@ -467,6 +533,11 @@ impl Transfer {
         if buf.is_empty() {
             return;
         }
+        if self.tunnel_connected {
+            let _ = crate::tracelog::write_log(&buf, "ignout");
+            return;
+        }
+        let _ = crate::tracelog::write_log(&buf, "rcvbuf");
         if !self.stopped.load(Ordering::SeqCst) {
             self.buffer.add_buffer(buf);
         }
@@ -526,7 +597,8 @@ impl Transfer {
 
     /// Port of Go `writeAll`.
     pub fn write_all(&mut self, buf: &[u8]) -> Result<(), TrzszError> {
-        super::encoding::write_all(&mut self.writer, buf)
+        let buf = crate::tracelog::write_log(buf, "tosvr");
+        super::encoding::write_all(&mut self.writer, &buf)
     }
 
     /// Port of Go `sendLine`: `#<typ>:<buf><newline>`.
@@ -1212,7 +1284,53 @@ impl Transfer {
     }
 }
 
-/// Result of `create_dir_or_file`.
+/// Handle for pausing an in-flight transfer from another thread.
+#[derive(Clone)]
+pub struct PauseHandle {
+    pausing: std::sync::Arc<AtomicBool>,
+    pause_idx: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl PauseHandle {
+    pub fn pause(&self) {
+        if !self.pausing.swap(true, Ordering::SeqCst) {
+            self.pause_idx.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub fn resume(&self) {
+        self.pausing.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Handle for `stopTransferringFiles` from a signal handler thread.
+///
+/// Go's `handleServerSignal` calls `stopTransferringFiles(false)` from the
+/// signal goroutine; the Rust equivalent needs an owned handle, so the flags
+/// and the buffer stop channel are shared instead of borrowed.
+#[derive(Clone)]
+pub struct StopHandle {
+    stopped: std::sync::Arc<AtomicBool>,
+    stop_and_delete: std::sync::Arc<AtomicBool>,
+    stop_tx: crossbeam_channel::Sender<()>,
+}
+
+impl StopHandle {
+    /// Port of Go `stopTransferringFiles`.
+    pub fn stop(&self, stop_and_delete: bool) {
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.stop_and_delete
+            .store(stop_and_delete, Ordering::SeqCst);
+        let _ = self.stop_tx.try_send(());
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+}
+
 /// Result of `create_dir_or_file`.
 pub enum Created {
     File(std::fs::File),

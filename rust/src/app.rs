@@ -7,6 +7,7 @@
 use std::io::{IsTerminal, Read, Write};
 
 use crate::cli::{BaseArgs, Compress, TrzArgs, TszArgs};
+use crate::console;
 use crate::progress::TextProgressBar;
 use crate::proto::TrzszError;
 use crate::proto::escape::get_escape_chars;
@@ -101,9 +102,48 @@ fn spawn_input_pump(transfer: &Transfer) {
     });
 }
 
+/// Port of Go `setupVirtualTerminal` + `setupConsoleOutput` in `trz.go` /
+/// `tsz.go`: only Windows needs the console dance.
+fn install_console() {
+    if cfg!(windows) {
+        let _ = console::setup_virtual_terminal();
+        console::setup_console_output();
+    }
+}
+
+/// Port of Go `handleServerSignal`: SIGINT / SIGTERM stop the transfer instead
+/// of killing the process.
+fn handle_server_signal(transfer: &Transfer) {
+    let handle = transfer.stop_handle();
+    std::thread::spawn(move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if ctrlc::set_handler(move || {
+            let _ = tx.send(());
+        })
+        .is_err()
+        {
+            return;
+        }
+        if rx.recv().is_ok() {
+            handle.stop(false);
+        }
+    });
+}
+
+/// Runs Go's `cleanupOnExit` when `main` returns.
+struct ExitGuard;
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        console::cleanup_on_exit();
+    }
+}
+
 /// Port of Go `TrzMain`.
 pub fn trz_main(mut args: TrzArgs) -> i32 {
+    let _guard = ExitGuard;
     args.base.normalize();
+    install_console();
 
     if args.base.fork {
         match crate::fork::fork_to_background() {
@@ -151,6 +191,7 @@ pub fn trz_main(mut args: TrzArgs) -> i32 {
 
     let mut transfer = Transfer::new(Box::new(std::io::stdout()));
     spawn_input_pump(&transfer);
+    handle_server_signal(&transfer);
     if let Some((listener, port)) = tunnel {
         transfer.accept_on_tunnel(listener, &format!("{id:013}"), port);
     }
@@ -215,7 +256,9 @@ fn recv_files(
 
 /// Port of Go `TszMain`.
 pub fn tsz_main(mut args: TszArgs) -> i32 {
+    let _guard = ExitGuard;
     args.base.normalize();
+    install_console();
 
     if args.base.fork {
         match crate::fork::fork_to_background() {
@@ -253,6 +296,7 @@ pub fn tsz_main(mut args: TszArgs) -> i32 {
 
     let mut transfer = Transfer::new(Box::new(std::io::stdout()));
     spawn_input_pump(&transfer);
+    handle_server_signal(&transfer);
     if let Some((listener, port)) = tunnel {
         transfer.accept_on_tunnel(listener, &format!("{id:013}"), port);
     }
