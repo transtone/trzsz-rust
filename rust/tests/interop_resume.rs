@@ -1,7 +1,8 @@
-//! Resume (prefix hash) interoperability with the Go implementation.
+//! Resume (prefix hash) interoperability against a real `trz` / `tsz` server
+//! process.
 //!
-//! Same setup as `interop_go.rs`: the Rust side is the client, the Go binary is
-//! the server. Set `TRZSZ_GO_TRZ` / `TRZSZ_GO_TSZ` to enable.
+//! Same setup as `interop_files.rs`: the Rust side is the client, our own server
+//! binary answers, so no external implementation is needed.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -80,8 +81,15 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn go_bin(var: &str) -> Option<String> {
-    std::env::var(var).ok().filter(|p| Path::new(p).exists())
+/// The server side of these tests is our own `trz` / `tsz` binary, so the
+/// suite needs no external implementation.
+fn server_bin(which: &str) -> Option<String> {
+    let path = if which == "trz" {
+        env!("CARGO_BIN_EXE_trz")
+    } else {
+        env!("CARGO_BIN_EXE_tsz")
+    };
+    Path::new(path).exists().then(|| path.to_string())
 }
 
 fn handshake(client: &mut Transfer) {
@@ -104,11 +112,11 @@ fn resume_fixture(name: &str) -> (Vec<u8>, Vec<u8>) {
     (payload, partial)
 }
 
-/// Our sender resumes against the Go `trz` receiver (`trz -y`).
+/// Our sender resumes against the Rust `trz` receiver (`trz -y`).
 #[test]
-fn rust_client_resumes_to_go_trz() {
-    let Some(trz) = go_bin("TRZSZ_GO_TRZ") else {
-        eprintln!("skipped: TRZSZ_GO_TRZ is not set");
+fn rust_client_resumes_to_trz_server() {
+    let Some(trz) = server_bin("trz") else {
+        eprintln!("skipped: the server binary is missing");
         return;
     };
 
@@ -128,17 +136,17 @@ fn rust_client_resumes_to_go_trz() {
     assert_eq!(names, vec!["resume-up.bin".to_string()]);
     assert_eq!(server.wait(), 0);
 
-    let saved = std::fs::read(dst_dir.join("resume-up.bin")).expect("the Go server saved the file");
+    let saved = std::fs::read(dst_dir.join("resume-up.bin")).expect("the server saved the file");
     assert_eq!(saved, payload, "resumed file must match the source");
     let _ = std::fs::remove_dir_all(&src_dir);
     let _ = std::fs::remove_dir_all(&dst_dir);
 }
 
-/// Our receiver resumes against the Go `tsz` sender (`tsz -y`).
+/// Our receiver resumes against the Rust `tsz` sender (`tsz -y`).
 #[test]
-fn rust_client_resumes_from_go_tsz() {
-    let Some(tsz) = go_bin("TRZSZ_GO_TSZ") else {
-        eprintln!("skipped: TRZSZ_GO_TSZ is not set");
+fn rust_client_resumes_from_tsz_server() {
+    let Some(tsz) = server_bin("tsz") else {
+        eprintln!("skipped: the server binary is missing");
         return;
     };
 

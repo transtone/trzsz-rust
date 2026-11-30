@@ -1,6 +1,5 @@
-//! Directory (archive) interoperability with the Go implementation.
-//!
-//! Set `TRZSZ_GO_TRZ` / `TRZSZ_GO_TSZ` to enable; skipped otherwise.
+//! Directory (archive) interoperability with a real `trz` / `tsz` server
+//! process; no external implementation needed.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -79,8 +78,15 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn go_bin(var: &str) -> Option<String> {
-    std::env::var(var).ok().filter(|p| Path::new(p).exists())
+/// The server side of these tests is our own `trz` / `tsz` binary, so the
+/// suite needs no external implementation.
+fn server_bin(which: &str) -> Option<String> {
+    let path = if which == "trz" {
+        env!("CARGO_BIN_EXE_trz")
+    } else {
+        env!("CARGO_BIN_EXE_tsz")
+    };
+    Path::new(path).exists().then(|| path.to_string())
 }
 
 fn handshake(client: &mut Transfer) {
@@ -112,11 +118,11 @@ fn assert_tree(root: &Path) {
     assert!(dir.join("empty").is_dir(), "empty directory lost");
 }
 
-/// Our client uploads a directory to the Go `trz` server.
+/// Our client uploads a directory to the Rust `trz` server.
 #[test]
-fn rust_client_uploads_directory_to_go_trz() {
-    let Some(trz) = go_bin("TRZSZ_GO_TRZ") else {
-        eprintln!("skipped: TRZSZ_GO_TRZ is not set");
+fn rust_client_uploads_directory_to_trz_server() {
+    let Some(trz) = server_bin("trz") else {
+        eprintln!("skipped: the server binary is missing");
         return;
     };
 
@@ -137,11 +143,11 @@ fn rust_client_uploads_directory_to_go_trz() {
     let _ = std::fs::remove_dir_all(&dst_root);
 }
 
-/// The Go `tsz -d` server sends a directory to our client.
+/// The Rust `tsz -d` server sends a directory to our client.
 #[test]
-fn rust_client_downloads_directory_from_go_tsz() {
-    let Some(tsz) = go_bin("TRZSZ_GO_TSZ") else {
-        eprintln!("skipped: TRZSZ_GO_TSZ is not set");
+fn rust_client_downloads_directory_from_tsz_server() {
+    let Some(tsz) = server_bin("tsz") else {
+        eprintln!("skipped: the server binary is missing");
         return;
     };
 

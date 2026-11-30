@@ -1,9 +1,9 @@
 # trzsz (Rust)
 
-A Rust port of [trzsz-go](https://github.com/trzsz/trzsz-go): `trz`, `tsz` and
-the `trzsz` wrapper. Wire compatible with the Go implementation — the same
-`::TRZSZ:TRANSFER:` handshake, the same protocol versions 2/3/4, the same
-escapes — so a Rust client talks to a Go server and the other way round.
+A standalone Rust implementation of `trz` / `tsz` and the `trzsz` wrapper. It
+uses the same wire protocol as the other trzsz implementations — the same
+`::TRZSZ:TRANSFER:` handshake, protocol versions 2/3/4 and escapes — so it can
+be mixed with them on either end. Nothing here needs a Go toolchain.
 
 ## Build
 
@@ -23,7 +23,7 @@ and the remote host. The `trzsz` wrapper only needs to exist locally; `trz` and
 
 ## Usage
 
-Identical to the Go version:
+Same CLI surface as the other trzsz implementations:
 
 ```bash
 # local: wrap the ssh session
@@ -42,7 +42,7 @@ Options: `trzsz [-h] [-v] [-r] [-t] [-d] [-z] [-o] command line`, plus `trz` /
 
 | Area | Status |
 |---|---|
-| Protocol core (transfer / pipeline / resume / archive / tunnel) | done, Go interop tested |
+| Protocol core (transfer / pipeline / resume / archive / tunnel) | done, CLI-level end-to-end tested |
 | `trz` / `tsz` CLI, directory transfer, resume, tunnel, fork | done |
 | `trzsz` wrapper: pty, trigger detection, progress bar, OSC52 | done |
 | Pause / resume and the Ctrl-C stop prompt | done |
@@ -52,12 +52,11 @@ Options: `trzsz [-h] [-v] [-r] [-t] [-d] [-z] [-o] command line`, plus `trz` /
 | tmux normal mode / `tmux -CC` framing | ported, unit tested; a live `tmux -CC` session is the remaining check |
 | Relay (`-r`) with standby reset and tunnel | ported, tunnel tested over loopback |
 
-Known differences from the Go implementation are listed in
-`../RUST_PORT_PLAN.md` §9.
+Protocol notes and known deviations are listed in `../RUST_PORT_PLAN.md` §9.
 
 ## Library use
 
-`TrzszFilter` is the embeddable object (Go's `trzsz.TrzszFilter`):
+`TrzszFilter` is the embeddable object:
 
 ```rust
 use trzsz::filter::{FilterOptions, TrzszFilter};
@@ -84,11 +83,8 @@ cargo clippy --all-targets
 cargo fmt --check
 ```
 
-Interop against the Go binaries runs automatically when they are available:
-
-```bash
-TRZSZ_GO_TRZ=/path/to/go/trz TRZSZ_GO_TSZ=/path/to/go/tsz cargo test
-```
+The integration tests spawn the freshly built `trz` / `tsz` as the server, so
+the suite is self-contained (no external implementation, no network).
 
 `TRZSZ_ZMODEM_SZ` / `TRZSZ_ZMODEM_RZ` point at the lrzsz binaries for the `-z`
 path, `TRZSZ_CYGPATH` at the Cygwin `cygpath` helper.

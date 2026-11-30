@@ -1,5 +1,5 @@
 //! Spawn our own `trz` / `tsz` binaries as the server and drive them from a
-//! scripted client, the same way `interop_go.rs` drives the Go binaries.
+//! scripted client, the same way `interop_files.rs` does per file kind.
 //!
 //! This covers the CLI wiring (trigger line, argument parsing, exit codes,
 //! Windows framing) that the in-process tests skip.

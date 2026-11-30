@@ -1,5 +1,7 @@
 # trzsz-go → Rust 迁移计划
 
+> 本分支（`rust`）已**不再包含 Go 代码**：`cmd/`、`trzsz/`、`go.mod`、`Makefile`、`.goreleaser.yaml`、`debian/`、Go 的 CI workflow 均已删除，仓库根只剩 `rust/`、文档与 Rust 的 publish workflow。Go 实现在其他分支保留。本文档保留为迁移档案：文中出现的 Go 文件/函数名仅作来源对照，**不构成任何构建或测试依赖**。
+
 状态：已定稿范围 —— **与 Go 版本功能完全一致**（含平台矩阵、参数、交互行为、库嵌入能力），不做功能增删、不做协议改动。`../rzsz` 仅作协议参考，不引代码、不作依赖。目标：新增 `rust` 分支，用 Rust 1:1 重实现 `trz` / `tsz` / `trzsz`，Go 版本作为 oracle 保留到 P4 结束。
 
 ## 0. 事实基线（已核对）
@@ -203,7 +205,7 @@ rust/
 - 2 MB 随机数据流式上传（验证流式发送与 Go 接收端的兼容性）
 - 自身 CLI 当服务端（`tests/cli_servers.rs`）
 
-对拍方法：`TRZSZ_GO_TRZ` / `TRZSZ_GO_TSZ` 指向 Go 二进制，测试自动启用，否则跳过。
+对拍方法：历史上的 Go 对拍靠 `TRZSZ_GO_TRZ` / `TRZSZ_GO_TSZ`；现已改为同一套测试用例直接拉起本仓新构建的 `trz` / `tsz` 作为服务端（`tests/interop_files.rs`、`interop_directory.rs`、`interop_resume.rs`），无需任何外部实现。
 
 ### 未完成 / 待环境验证
 
@@ -288,10 +290,10 @@ rust/
 - 验收：`cargo run --example ssh_client` 完成上传/下载；API 文档注释齐全。
 
 #### WP8 平台矩阵与打包（2 人日，需 CI/多机）
-- CI：Linux/macOS/Windows 三平台跑 `cargo test` + Go 互操作（下载 Go 二进制缓存）；`make test`-等价的 `cargo test --all-targets`。
-- 交叉构建：`.goreleaser.yaml` 的目标矩阵对齐（`cargo-dist` 或 `cargo-zigbuild`），FreeBSD 至少编译通过。
+- CI：Linux/macOS/Windows 三平台跑 `cargo fmt --check` + `clippy -D warnings` + `cargo test --all-targets` + release 构建；额外一个 FreeBSD `cargo check` job。**不引入 Go 工具链。**
+- 交叉构建：`.github/workflows/rust-release.yml` 用 `cross` 覆盖 linux(gnu/musl)/darwin/windows/freebsd 的 x86_64 与 aarch64。
 - 文档：`rust/README.md` + 主 README 安装段，`-z`/relay 的已知限制。
-- 验收：release 产物三平台可跑 `--version`；Linux 真机跑一次互操作矩阵。
+- 验收：release 产物三平台可跑 `--version`；CLI 级互操作矩阵（单文件 / 目录 / 续传 / 大文件）在 `cargo test --all-targets` 内自闭环。
 
 ### 10.3 时间线（顺序执行）
 
@@ -313,7 +315,7 @@ rust/
 ### 10.5 完成定义（DoD）
 
 - 第 9 节“未完成/待环境验证”只剩环境依赖项（真 tmux / lrzsz / 真 SSH 跳板 / 真拖拽），代码侧均已落地且单测覆盖。
-- 互操作矩阵：CI 的 `rust-interop-go` job 跑 `TRZSZ_GO_TRZ`/`TRZSZ_GO_TSZ` 全套（本机无 Go 工具链时自动跳过）。
+- 互操作矩阵：`tests/interop_*.rs` 以**本仓 `trz` / `tsz` 二进制**为服务端，覆盖单文件 / 目录 / 续传 / 大文件流式，全部在 `cargo test --all-targets` 内自动运行。
 - `tmux -CC`、`-z`、拖拽：帧级/字节级自动化已就位（`tests/tmux_cc.rs`、`zmodem_pump` 单测、`filter::tests::dropped_path_triggers_an_upload`），真机手测清单见第 9 节。
 - 库 API 有 `examples/ssh_client.rs` 与 `rust/README.md`。
 - 三平台 release 产物（`.github/workflows/rust-release.yml`）+ FreeBSD `cargo check`（`rust.yml`）。

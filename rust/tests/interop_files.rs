@@ -1,11 +1,9 @@
-//! Interoperability with the Go implementation.
+//! Interoperability of the CLI with an in-process client: a real `trz` / `tsz`
+//! process is the server, the Rust side plays the client (the `trzsz` filter),
+//! which is exactly how the pieces meet in the real world.
 //!
-//! Set `TRZSZ_GO_TRZ` / `TRZSZ_GO_TSZ` to the Go binaries to enable these tests;
-//! they are skipped otherwise (CI images without a Go toolchain).
-//!
-//! The Rust side plays the client (the `trzsz` filter), the Go binary plays the
-//! server (`trz` / `tsz`), which is exactly how the two implementations meet in
-//! the real world.
+//! No external implementation is needed; the binaries are the ones cargo just
+//! built for this test run.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -21,7 +19,7 @@ struct Server {
     _reader: thread::JoinHandle<()>,
 }
 
-/// Spawn a Go binary and wire its stdio to a `Transfer` acting as the client.
+/// Spawn a server binary and wire its stdio to a `Transfer` acting as the client.
 fn connect(command: &str, args: &[&str], cwd: &Path) -> (Transfer, Server) {
     let mut child = Command::new(command)
         .args(args)
@@ -35,7 +33,7 @@ fn connect(command: &str, args: &[&str], cwd: &Path) -> (Transfer, Server) {
     let stdin = child.stdin.take().expect("child stdin");
     let mut stdout = child.stdout.take().expect("child stdout");
 
-    // Go on Windows speaks a `"!\n"` newline and disables binary mode.
+    // Windows uses the `"!\n"` newline and disables binary mode.
     set_affected_by_windows(cfg!(windows));
 
     let transfer = Transfer::new(Box::new(stdin));
@@ -67,7 +65,7 @@ impl Server {
     fn wait(mut self) -> i32 {
         self.child
             .wait()
-            .expect("wait for the Go binary")
+            .expect("wait for the server binary")
             .code()
             .unwrap_or(-1)
     }
@@ -86,15 +84,22 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn go_bin(var: &str) -> Option<String> {
-    std::env::var(var).ok().filter(|p| Path::new(p).exists())
+/// The server side of these tests is our own `trz` / `tsz` binary, so the
+/// suite needs no external implementation.
+fn server_bin(which: &str) -> Option<String> {
+    let path = if which == "trz" {
+        env!("CARGO_BIN_EXE_trz")
+    } else {
+        env!("CARGO_BIN_EXE_tsz")
+    };
+    Path::new(path).exists().then(|| path.to_string())
 }
 
-/// Upload: the Rust client sends a file to the Go `trz` server.
+/// Upload: the Rust client sends a file to the Rust `trz` server.
 #[test]
-fn rust_client_uploads_to_go_trz() {
-    let Some(trz) = go_bin("TRZSZ_GO_TRZ") else {
-        eprintln!("skipped: TRZSZ_GO_TRZ is not set");
+fn rust_client_uploads_to_trz_server() {
+    let Some(trz) = server_bin("trz") else {
+        eprintln!("skipped: the server binary is missing");
         return;
     };
 
@@ -120,17 +125,17 @@ fn rust_client_uploads_to_go_trz() {
     assert_eq!(names, vec!["upload.bin".to_string()]);
     assert_eq!(server.wait(), 0);
 
-    let saved = std::fs::read(dst_dir.join("upload.bin")).expect("the Go server saved the file");
+    let saved = std::fs::read(dst_dir.join("upload.bin")).expect("the server saved the file");
     assert_eq!(saved, payload);
     let _ = std::fs::remove_dir_all(&src_dir);
     let _ = std::fs::remove_dir_all(&dst_dir);
 }
 
-/// Download: the Go `tsz` server sends a file to the Rust client.
+/// Download: the Rust `tsz` server sends a file to the Rust client.
 #[test]
-fn rust_client_downloads_from_go_tsz() {
-    let Some(tsz) = go_bin("TRZSZ_GO_TSZ") else {
-        eprintln!("skipped: TRZSZ_GO_TSZ is not set");
+fn rust_client_downloads_from_tsz_server() {
+    let Some(tsz) = server_bin("tsz") else {
+        eprintln!("skipped: the server binary is missing");
         return;
     };
 
@@ -169,9 +174,9 @@ fn rust_client_downloads_from_go_tsz() {
 /// The streaming sender must stay wire compatible with Go: send a multi-megabyte
 /// incompressible file (so the profitability probe picks "no compression").
 #[test]
-fn rust_client_uploads_large_incompressible_to_go_trz() {
-    let Some(trz) = go_bin("TRZSZ_GO_TRZ") else {
-        eprintln!("skipped: TRZSZ_GO_TRZ is not set");
+fn rust_client_uploads_large_incompressible_to_trz_server() {
+    let Some(trz) = server_bin("trz") else {
+        eprintln!("skipped: the server binary is missing");
         return;
     };
 
@@ -204,7 +209,7 @@ fn rust_client_uploads_large_incompressible_to_go_trz() {
     client.client_exit(&format_saved_files(&names, "")).unwrap();
     assert_eq!(server.wait(), 0);
 
-    let saved = std::fs::read(dst_dir.join("big.bin")).expect("the Go server saved the file");
+    let saved = std::fs::read(dst_dir.join("big.bin")).expect("the server saved the file");
     assert_eq!(saved.len(), payload.len());
     assert!(saved == payload, "content mismatch after streaming upload");
     let _ = std::fs::remove_dir_all(&src_dir);

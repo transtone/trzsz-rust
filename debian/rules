@@ -1,6 +1,0 @@
-#!/usr/bin/make -f
-export CGO_ENABLED=0
-export GOCACHE=/tmp/.cache/go-build
-
-%:
-	PATH="/usr/lib/go-1.26/bin:${PATH}" dh $@
