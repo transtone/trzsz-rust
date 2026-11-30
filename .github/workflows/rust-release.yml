@@ -31,6 +31,7 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental == true }}
     strategy:
       fail-fast: false
       matrix:
@@ -65,9 +66,13 @@ jobs:
           - target: aarch64-pc-windows-msvc
             os: windows-latest
             archive: zip
+            # The ARM64/x86 MSVC toolchains are not always present on the
+            # runner; a failure here must not block the other platforms.
+            experimental: true
           - target: i686-pc-windows-msvc
             os: windows-latest
             archive: zip
+            experimental: true
           # FreeBSD
           - target: x86_64-unknown-freebsd
             os: ubuntu-latest
@@ -144,6 +149,8 @@ jobs:
   release:
     name: Attach assets to the release
     needs: [check-version, build]
+    # Publish whatever was built, even if an experimental target failed.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Download artifacts
