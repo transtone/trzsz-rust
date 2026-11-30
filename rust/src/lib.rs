@@ -17,6 +17,7 @@ pub mod tracelog;
 pub mod version;
 pub mod wrapper;
 pub mod zmodem;
+pub mod zmodem_pump;
 
 pub use app::{trz_main, tsz_main};
 pub use cli::{BaseArgs, BufSize, Compress, TrzArgs, TrzszArgs, TszArgs};

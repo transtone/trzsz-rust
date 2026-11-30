@@ -10,6 +10,7 @@
 //! them once the plumbing lands.
 
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::config::TrzszConfig;
@@ -44,6 +45,8 @@ pub struct TrzszFilter {
     options: FilterOptions,
     config: TrzszConfig,
     active_control: Arc<Mutex<Option<Arc<TransferControl>>>>,
+    /// The running lrzsz pump, if `-z` is on and the remote started zmodem.
+    zmodem: Arc<Mutex<Option<Arc<crate::zmodem_pump::ZmodemSession>>>>,
     /// Paths queued for the next upload trigger (Go `OneTimeUpload`).
     pending_upload: Arc<Mutex<Option<Vec<String>>>>,
     closing: Arc<Mutex<bool>>,
@@ -69,6 +72,7 @@ impl TrzszFilter {
             options,
             config: TrzszConfig::default(),
             active_control: Arc::new(Mutex::new(None)),
+            zmodem: Arc::new(Mutex::new(None)),
             pending_upload: Arc::new(Mutex::new(None)),
             closing: Arc::new(Mutex::new(false)),
         }
@@ -175,7 +179,12 @@ impl TrzszFilter {
             .enable_osc52
             .then(crate::osc52::Osc52Detector::new);
         let mut worker: Option<std::thread::JoinHandle<Result<String, TrzszError>>> = None;
-        let mut stdout = std::mem::replace(&mut self.client_out, Box::new(std::io::sink()));
+        // Shared with the transfer thread and the zmodem pump, so a client
+        // writer clone is possible (Go passes `clientOut` around).
+        let client_out: SharedWriter = Arc::new(Mutex::new(std::mem::replace(
+            &mut self.client_out,
+            Box::new(std::io::sink()),
+        )));
 
         loop {
             if self.is_closing() {
@@ -204,19 +213,26 @@ impl TrzszFilter {
                     });
                     *self.active_control.lock().expect("control lock") = None;
                     if let Err(e) = result {
-                        let _ = stdout.write_all(format!("\r\ntrzsz: {e}\r\n").as_bytes());
-                        let _ = stdout.flush();
+                        write_client(&client_out, format!("\r\ntrzsz: {e}\r\n").as_bytes());
                     }
                 }
                 continue;
+            }
+
+            // A running zmodem client swallows the server output.
+            if let Some(session) = self.zmodem.lock().expect("zmodem lock").clone() {
+                if session.is_transferring_files() {
+                    session.handle_server_output(chunk);
+                    continue;
+                }
+                *self.zmodem.lock().expect("zmodem lock") = None;
             }
 
             let mut search = tail.clone();
             search.extend_from_slice(chunk);
             if let Some(trigger) = parse_trigger(&search) {
                 let trigger_at = find_last(&search, TRIGGER).unwrap_or(search.len());
-                let _ = stdout.write_all(&search[..trigger_at]);
-                let _ = stdout.flush();
+                write_client(&client_out, &search[..trigger_at]);
                 tail.clear();
 
                 let config = self.config_for_trigger();
@@ -232,9 +248,21 @@ impl TrzszFilter {
                 continue;
             }
 
+            // Go detects the lrzsz handshake right before forwarding the bytes.
+            if self.options.enable_zmodem
+                && let Some(detected) = crate::zmodem::detect_zmodem(
+                    &search,
+                    self.config.zmodem_auto_rename.unwrap_or(false),
+                )
+            {
+                write_client(&client_out, chunk);
+                self.start_zmodem(detected, &client_out);
+                tail.clear();
+                continue;
+            }
+
             let out = crate::tracelog::write_log(chunk, "svrout");
-            let _ = stdout.write_all(&out);
-            let _ = stdout.flush();
+            write_client(&client_out, &out);
 
             tail.extend_from_slice(chunk);
             if tail.len() > 256 {
@@ -246,8 +274,81 @@ impl TrzszFilter {
         if let Some(handle) = worker.take() {
             let _ = handle.join();
         }
-        self.client_out = stdout;
+        self.client_out = Box::new(SharedPtyWriter(client_out));
         Ok(())
+    }
+
+    /// Port of Go `handleZmodemEvent` + `uploadFiles` / `downloadFiles`: launch
+    /// the local lrzsz client and start the pump.
+    fn start_zmodem(&self, detected: crate::zmodem::ZmodemTransfer, client_out: &SharedWriter) {
+        use crate::zmodem::ZmodemDirection;
+
+        let upload = detected.direction == ZmodemDirection::Upload;
+        let files = if upload {
+            self.config_for_trigger()
+                .default_upload_path
+                .map(|path| {
+                    path.split(';')
+                        .filter(|item| !item.is_empty())
+                        .map(crate::proto::source_file::resolve_home_dir)
+                        .collect::<Vec<String>>()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let download_path = self
+            .config
+            .default_download_path
+            .as_ref()
+            .map(|path| std::path::PathBuf::from(crate::proto::source_file::resolve_home_dir(path)))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+        let server_in = Arc::clone(&self.server_in);
+        let client_out = Arc::clone(client_out);
+        let slot = Arc::clone(&self.zmodem);
+        let direction = if upload {
+            crate::zmodem_pump::Direction::Upload
+        } else {
+            crate::zmodem_pump::Direction::Download
+        };
+
+        std::thread::spawn(move || {
+            // Go waits 100 ms: the server may fail before the client starts.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let process = match crate::zmodem::launch(&detected, &files, &download_path) {
+                Ok(process) => process,
+                Err(e) => {
+                    write_client(&client_out, format!("\r\n{e}\r\n").as_bytes());
+                    return;
+                }
+            };
+            let session = Arc::new(crate::zmodem_pump::ZmodemSession::new(
+                Box::new(process.stdin),
+                Box::new(SharedPtyWriter(Arc::clone(&server_in))),
+                Box::new(SharedPtyWriter(Arc::clone(&client_out))),
+                direction,
+            ));
+            *slot.lock().expect("zmodem lock") = Some(Arc::clone(&session));
+
+            let stderr_session = Arc::clone(&session);
+            let stderr = process.stderr;
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                for line in std::io::BufReader::new(stderr).lines() {
+                    match line {
+                        Ok(line) => stderr_session.handle_stderr_line(&line),
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let mut child = process.child;
+            std::thread::spawn(move || crate::zmodem_pump::ensure_client_exit(&mut child));
+
+            session.pump_client_output(process.stdout);
+            *slot.lock().expect("zmodem lock") = None;
+        });
     }
 
     /// The queued `one_time_upload` wins over the configured upload path.
@@ -269,6 +370,7 @@ impl TrzszFilter {
         let server_in = Arc::clone(&self.server_in);
         let active_control = Arc::clone(&self.active_control);
         let closing = Arc::clone(&self.closing);
+        let zmodem = Arc::clone(&self.zmodem);
         let drag = self.options.enable_drag_file.then(|| DragState {
             upload_command: self
                 .config
@@ -293,6 +395,15 @@ impl TrzszFilter {
                             control.handle_client_input(chunk);
                             continue;
                         }
+                        // Go `sendInput`: Ctrl-C interrupts a running lrzsz client.
+                        if let Some(session) = zmodem.lock().expect("zmodem lock").clone() {
+                            if chunk == b"\x03" {
+                                session.stop_transferring_files();
+                            }
+                            if session.is_transferring_files() {
+                                continue;
+                            }
+                        }
                         if let Some(state) = drag.as_mut()
                             && handle_drag_input(state, &server_in, chunk)
                         {
@@ -313,6 +424,14 @@ impl TrzszFilter {
 
 /// Writer that hands transfer output to the server (and traces it).
 struct SharedPtyWriter(SharedWriter);
+
+/// Write to the client stream held behind the shared lock.
+fn write_client(client_out: &SharedWriter, buf: &[u8]) {
+    if let Ok(mut out) = client_out.lock() {
+        let _ = out.write_all(buf);
+        let _ = out.flush();
+    }
+}
 
 /// State of the drag detection while the operator is still dropping files.
 struct DragState {
