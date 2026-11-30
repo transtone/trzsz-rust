@@ -236,8 +236,8 @@ rust/
 
 ### 仍缺（另行评估）
 
-- **拖拽的 tmux -CC / Warp / 剪贴板去重**：`decodeTmuxInput`（`send -t %pane` 解码）、`uploadDragFiles` 的 tmux 分支、Warp 终端延迟启用、`clipboard.ReadAll()` 粘贴去重均未实现（`DragFilesInfo.tmux_*` 字段仍是空壳）。
-- 第 9 节“未完成 / 待环境验证”中的环境项（真 `tmux -CC`、lrzsz 实传、真 SSH 跳板、真拖拽、FreeBSD 编译验证）。
+- 没有已知的功能代码缺口：第 1–9 项均已实现（客户端隧道、路径选择器、resize 自适应、拖拽回显与白名单、tmux -CC 拖拽 / 剪贴板去重 / Warp 延迟、库 API 补齐、wrapper 信号、zmodem 光标）。
+- 剩余项均为**环境验证**，见第 9 节“未完成 / 待环境验证”（真 `tmux -CC`、lrzsz 实传、真 SSH 跳板、真拖拽、FreeBSD 编译验证、macOS 实跑）。
 
 ## 10. 覆盖率补齐计划（最后 20–25%）—— **已执行完毕，WP1–WP8 全部落地**
 
