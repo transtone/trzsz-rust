@@ -834,8 +834,23 @@ impl Transfer {
         }
         let typ = String::from_utf8_lossy(&line[1..idx]).into_owned();
         let buf = String::from_utf8_lossy(&line[idx + 1..]).into_owned();
+        crate::filter::debug_log(&format!(
+            "recv #{typ}: {} bytes (expect {expect_type})",
+            buf.len()
+        ));
         if typ != expect_type {
             return Err(TrzszError::new(buf, typ, true));
+        }
+        // Line endings can arrive with leftover junk from the peer's terminal
+        // (a CR from a CRLF translation, or the `!` of the Windows protocol).
+        // None of the payloads is allowed to contain them, so trim and report.
+        let trimmed = buf.trim_end_matches(['\r', '!']);
+        if trimmed.len() != buf.len() {
+            crate::filter::debug_log(&format!(
+                "trimmed trailing junk from #{typ}: {:?}",
+                &buf[trimmed.len()..]
+            ));
+            return Ok(trimmed.to_string());
         }
         Ok(buf)
     }

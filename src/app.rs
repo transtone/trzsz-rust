@@ -105,6 +105,12 @@ fn spawn_input_pump(transfer: &Transfer) {
 /// Port of Go `setupVirtualTerminal` + `setupConsoleOutput` in `trz.go` /
 /// `tsz.go`: only Windows needs the console dance.
 fn install_console() {
+    // Go's `SetAffectedByWindows` test hook, exposed as an env switch so the
+    // Windows protocol quirks can be reproduced/disabled on demand.
+    if let Ok(value) = std::env::var("TRZSZ_AFFECTED_BY_WINDOWS") {
+        let affected = !matches!(value.trim(), "0" | "false" | "no");
+        crate::proto::set_affected_by_windows(affected);
+    }
     if cfg!(windows) {
         let _ = console::setup_virtual_terminal();
         console::setup_console_output();

@@ -1,0 +1,18 @@
+fix(proto): tolerate a peer's `!` / CR line terminators
+
+A `#ACT:` payload of 160 base64 chars ending in `!` made the receiving side
+decode "…!" and die with `Invalid symbol 33, offset 160.` — the peer was
+terminating its lines with the Windows protocol's `!`, while we read plain
+`\n` lines (the reverse mix of `windows_protocol` / `isWindowsEnvironment`
+happens whenever one end disagrees about the peer's platform).
+
+`recv_check` now trims trailing `\r` and `!` from the payload: neither can
+appear in base64 or in the zlib+base64 encoding of the string messages, so
+nothing legitimate is lost. A real corruption still errors as before.
+
+Also added `TRZSZ_DEBUG=1` tracing for the receiving side (`recv #TYPE: n
+bytes` plus what was trimmed) and the Go-style `TRZSZ_AFFECTED_BY_WINDOWS`
+switch so the Windows protocol quirks can be reproduced or switched off.
+
+tests/line_junk.rs covers the trailing `!` on `#ACT`/`#COMP` and the trailing
+CR on `#SUCC`.
