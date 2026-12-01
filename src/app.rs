@@ -24,12 +24,21 @@ use crate::version::VERSION;
 /// plain stream, which interoperates correctly.
 ///
 /// Enable with `TRZSZ_TUNNEL=1`. See `tests/tunnel.rs` and RUST_PORT_PLAN.md.
+/// Tunnel listener for this process.
+///
+/// The tunnel moves the protocol onto a TCP stream (a real speedup over the
+/// terminal) and is enabled unless `TRZSZ_TUNNEL=0` says otherwise. Clients
+/// without a tunnel connector simply ignore the advertised port, so this only
+/// affects peers that can dial through the session (tssh does).
+///
+/// Verified against the Go client library in both directions, 200 KB and 2 MB:
+/// see `tests/tunnel.rs` and RUST_PORT_PLAN.md.
 fn tunnel_listener() -> Option<(std::net::TcpListener, u16)> {
-    let enabled = matches!(
+    let disabled = matches!(
         std::env::var("TRZSZ_TUNNEL").as_deref(),
-        Ok("1") | Ok("true") | Ok("yes")
+        Ok("0") | Ok("false") | Ok("no")
     );
-    if !enabled {
+    if disabled {
         return None;
     }
     Transfer::listen_for_tunnel()

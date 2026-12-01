@@ -15,7 +15,7 @@ use crossbeam_channel::Sender;
 use trzsz::TrzszBuffer;
 use trzsz::TrzszVersion;
 use trzsz::proto::source_file::{check_paths_readable, format_saved_files};
-use trzsz::proto::transfer::{SendConfigOptions, Transfer};
+use trzsz::proto::transfer::{SendConfigOptions, Transfer, set_affected_by_windows};
 
 struct ChanWriter(Sender<Vec<u8>>);
 
@@ -79,13 +79,11 @@ fn incompressible(len: usize) -> Vec<u8> {
 }
 
 /// Upload over a tunnel: `ACT`, `CFG` and every chunk travel on the TCP stream.
-///
-/// Known broken: the receiver pulls `ACT` off the tunnel but the peers then stop
-/// seeing each other's lines (a real `tssh` client hangs the same way), which is
-/// why `trz`/`tsz` only announce a tunnel port with `TRZSZ_TUNNEL=1`.
-#[ignore = "tunnel transfers hang; see RUST_PORT_PLAN.md §9"]
 #[test]
 fn upload_over_a_tunnel() {
+    // Mirror the field deployment (non-Windows server, one dialect only) instead
+    // of mixing the Windows `!\n` dialect into the picture.
+    set_affected_by_windows(false);
     let payload = incompressible(200_000);
     let src_dir = temp_dir("src");
     let dst_dir = temp_dir("dst");

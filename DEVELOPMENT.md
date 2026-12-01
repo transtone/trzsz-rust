@@ -110,9 +110,10 @@ Cross builds (aarch64, musl, FreeBSD) go through `cross`, so they run on
   because trzsz writes to the tmux client's tty, or uses `-CC` control mode).
   The binaries print a warning when `ZELLIJ` is set. The Go implementation has
   the same limitation.
-- **tunnel**: `trz` / `tsz` announce a tunnel port only with `TRZSZ_TUNNEL=1`;
-  the tunnel still hangs against a Go peer (`tests/tunnel.rs`), so the terminal
-  stream is used by default.
+- **tunnel**: on by default (the peer only uses it when it can dial through the
+  session, as tssh does; others ignore the advertised port). Set
+  `TRZSZ_TUNNEL=0` to disable. Verified against the Go client library both ways
+  at 200 KB and 2 MB (`tests/tunnel.rs`, `tools/gointerop/`).
 
 ## Tests
 

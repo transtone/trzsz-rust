@@ -1,0 +1,26 @@
+fix(tunnel): one reader per tunnel stream, and the tunnel back on by default
+
+The tunnel hung a real Go client because `recvAction` attached the stream a
+second time: `acceptOnTunnel` already pumps the socket into the receive buffer,
+so a second reader thread split the stream between two threads and the line
+order fell apart. `recv_action` now only swaps the writer, exactly like Go
+(`t.writer = *t.tunnelConn`).
+
+Second, smaller piece: with the Windows dialect the peer writes `!\n`, and the
+trailing `!` used to stay in the `ACT` payload; `recv_check` trims it now.
+
+Verified with the Go client library tssh embeds (trzsz-go
+v1.2.1-0.20261024075151), over pipes, field-like non-Windows dialect:
+
+| direction | payload | tunnel | result |
+|---|---|---|---|
+| Go -> Rust trz | 200 KB / 2 MB | on | hash match |
+| Rust tsz -> Go | 200 KB / 2 MB | on | hash match |
+| both | 2 MB | off (`TRZSZ_TUNNEL=0`) | hash match |
+
+So the tunnel is enabled by default again; clients without a connector (our own
+`trzsz` CLI) ignore the advertised port and keep to the terminal stream.
+`tests/tunnel.rs` is no longer `#[ignore]`d, and the Go-side harness lives in
+`tools/gointerop/` so the check is reproducible.
+
+Bump to 1.2.5.

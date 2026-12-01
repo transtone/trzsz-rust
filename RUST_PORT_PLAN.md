@@ -215,7 +215,8 @@ src/
 - **tssh 库对拍**（本机 harness，取 tssh 的 `go.mod` 里同一版本 `v1.2.1-0.20261024075151`）：
   - Go 客户端 → Rust `trz` 上传 200 KB 随机数据：OK，hash 一致
   - Rust `tsz` → Go 客户端下载 200 KB：OK，hash 一致
-  - 开 tunnel（`TRZSZ_TUNNEL=1`）时 hang → 目前默认关闭
+  - **tunnel 开**：200 KB 与 2 MB 的上传、下载共四组全部 hash 一致（`tests/tunnel.rs` + `tools/gointerop/`）
+  - tunnel 关（`TRZSZ_TUNNEL=0`）：同样的四组也全部一致（退回终端流）
 
 对拍方法：历史上的 Go 对拍靠 `TRZSZ_GO_TRZ` / `TRZSZ_GO_TSZ`；现已改为同一套测试用例直接拉起本仓新构建的 `trz` / `tsz` 作为服务端（`tests/interop_files.rs`、`interop_directory.rs`、`interop_resume.rs`），无需任何外部实现。
 
@@ -248,13 +249,12 @@ src/
 13. **Windows 的 pty 后端是 `conpty` crate**（Go 用 `github.com/UserExistsError/conpty`），Unix 仍用 `portable-pty`；两者统一在 `PtyControl`（resize / kill / wait / close）后面。`portable-pty` 的 ConPTY 读端在子进程退出后不 EOF，又无法主动关闭，所以换掉。
 14. **raw mode 在打印 trigger 之前开**（Go 是在下一行 `MakeRaw`）。否则控制台仍开 echo，会把客户端的 `#ACT:` 回显进协议流，握手卡死。已在本机 Windows 上复现并修复。
 15. **服务端不画进度条**（1.2.3）。Go 只在客户端（`filter.clientOut`）画画；我们曾经在 `trz`/`tsz` 的 stdout（即协议流）上画，`\x1b[?25l` 粘到 `#SUCC:` 前面，真机客户端直接报 `[TrzszError] [?25l#SUCC:`。回归用例：`tests/proto_stream.rs`。
-16. **tunnel 默认不广播端口**（`TRZSZ_TUNNEL=1` 才开）。目前开隧道会与 Go/tssh 客户端互相卡住（`tests/tunnel.rs` 可复现），关掉后与 Go 双向互通。
+16. **tunnel 默认开启**（`TRZSZ_TUNNEL=0` 可关）。曾经的 hang 是两个 bug：① `recvAction` 又启动了一个隧道 reader，两个线程抢同一个 TCP 流，分片乱序；② Windows 方言下 `ACT` 尾部的 `!` 没被剥。现在只启动一个 reader（`accept_on_tunnel`）+ `recv_check` 剥尾随 `!`，已与 Go 客户端库双向对拍（200 KB / 2 MB，上传下载均 hash 一致）。客户端没有 tunnel connector（如我们的 `trzsz` CLI）时会忽略广播的端口，自动退回终端流。
 17. **zellij 里无法工作**（与 Go 同病）：zellij 的 pane 把所有输出送给自己的 VT 解析器再重绘（`zellij-server/src/panes/terminal_pane.rs` → `vt_parser::Parser::feed`），没有 raw passthrough；协议流穿不过去。tmux 能行是因为 trzsz 主动绕过它（写 tmux client tty / `-CC` 控制模式），zellij 面板拿不到这样的句柄。已在 `trz`/`tsz` 启动时检测 `ZELLIJ` 并给出明确警告（1.2.4），免得用户在 pane 里静默失败。
 
 ### 仍缺（另行评估）
 
-- **隧道（tunnel）链路不可用**：用 tssh 内嵌的 trzsz-go 库真机对拍，开 tunnel 时 `Receive data timeout`（Go 服务端 + 同一客户端则 OK）；关掉 tunnel 后上传/下载双向逐字节一致。因此 `trz`/`tsz` 目前**默认不广播 tunnel 端口**（`TRZSZ_TUNNEL=1` 才开），客户端自动退回普通流。复现用例：`tests/tunnel.rs`（`#[ignore]`）。定位线索：接收端已能从隧道读到 `ACT` 并切写端，之后双方都看不到对方的行。
-- 其余功能代码缺口已清（第 1–9 项）。
+- 功能代码缺口已清（第 1–9 项）：隧道已修好并默认启用。
 - 剩下的是**环境验证**，见第 9 节“未完成 / 待环境验证”（真 `tmux -CC`、lrzsz 实传、真 SSH 跳板、真拖拽、FreeBSD 编译验证、macOS 实跑）。
 - tssh（Go）的 Rust 化分析见 [TSH_PORT_PLAN.md](TSH_PORT_PLAN.md)，等本仓收尾后启动。
 
