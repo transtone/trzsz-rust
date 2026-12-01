@@ -1,16 +1,16 @@
-fix(ci): only run --version where the packaged binary can actually run
+fix(unix): restore the terminal before the final message
 
-The v1.2.1 run failed four targets (aarch64 linux gnu/musl, aarch64 windows,
-freebsd) with "cannot execute binary file: Exec format error" / exit 127: the
-packaging step executed cross-built binaries on the x86_64 runner.
+After a transfer the prompt came back glued to "Saved 1 file/directory to ."
+and the file list was indented by the previous line length. Two Go behaviours
+were missing from resetTerm:
 
-The check now runs only for archives that can execute on the runner (host
-arch match, plus the static x86_64-musl and the Windows x86/x64 builds); for
-cross builds it skips --version and asserts the machine type with `file`
-instead (x86-64 spelled with a dash, Windows targets skipped since Git Bash
-has no `file`). `if` is used instead of `&&` there, because a failing test
-under `set -e` aborted the step.
+- Go calls term.Restore(stdin) first; without it the tty is still raw, so '\n'
+  is not translated to CRLF and every line staircases. Transfer now carries a
+  `term_restore` callback (set by trz/tsz when raw mode was enabled) and calls
+  it before printing.
+- Go writes "\r\n" after the message and re-shows the cursor, which the
+  progress bar hid. Both are emitted now, plus tmuxRefreshClient() when the
+  server asked for tmux output junk.
 
-Verified by extracting the step and running it for all ten targets against
-stub build outputs and a stub `file`: 10/10 package, none execute a foreign
-binary.
+`term_reset_output()` holds the sequence so it is unit tested for the Unix and
+the Windows shapes (tests/term_reset.rs).

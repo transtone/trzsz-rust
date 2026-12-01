@@ -142,6 +142,10 @@ impl RawModeGuard {
             && crossterm::terminal::enable_raw_mode().is_ok();
         Self { enabled }
     }
+
+    fn enabled(&self) -> bool {
+        self.enabled
+    }
 }
 
 impl Drop for RawModeGuard {
@@ -217,6 +221,14 @@ pub fn trz_main(mut args: TrzArgs) -> i32 {
     );
 
     let mut transfer = Transfer::new(Box::new(std::io::stdout()));
+    // Leave raw mode before the final message, like Go's `resetTerm` does
+    // with `term.Restore`, or the message staircases and the prompt sticks to
+    // the last line.
+    if _raw.enabled() {
+        transfer.set_term_restore(|| {
+            let _ = crossterm::terminal::disable_raw_mode();
+        });
+    }
     spawn_input_pump(&transfer);
     handle_server_signal(&transfer);
     if let Some((listener, port)) = tunnel {
@@ -324,6 +336,11 @@ pub fn tsz_main(mut args: TszArgs) -> i32 {
     print_trigger("S", id, tunnel.as_ref().map(|(_, port)| *port).unwrap_or(0));
 
     let mut transfer = Transfer::new(Box::new(std::io::stdout()));
+    if _raw.enabled() {
+        transfer.set_term_restore(|| {
+            let _ = crossterm::terminal::disable_raw_mode();
+        });
+    }
     spawn_input_pump(&transfer);
     handle_server_signal(&transfer);
     if let Some((listener, port)) = tunnel {

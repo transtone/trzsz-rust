@@ -226,6 +226,9 @@ pub struct Transfer {
     pub(crate) config: TransferConfig,
     pub(crate) windows_protocol: bool,
     pub(crate) term_reseted: bool,
+    /// Restores the terminal (leaves raw mode) before the final message, like
+    /// Go's `term.Restore(t.stdinState)` inside `resetTerm`.
+    pub(crate) term_restore: Option<Box<dyn Fn() + Send + Sync>>,
     pub(crate) tunnel_connected: bool,
     pub(crate) tunnel_rx: Option<crossbeam_channel::Receiver<std::net::TcpStream>>,
     pub(crate) tunnel_stream: Option<std::net::TcpStream>,
@@ -258,6 +261,7 @@ impl Transfer {
             config: TransferConfig::default(),
             windows_protocol: false,
             term_reseted: false,
+            term_restore: None,
             tunnel_connected: false,
             tunnel_rx: None,
             tunnel_stream: None,
@@ -423,6 +427,11 @@ impl Transfer {
         self.apply_progress_columns_handle();
     }
 
+    /// Restore the terminal (leave raw mode) right before the final message.
+    pub fn set_term_restore<F: Fn() + Send + Sync + 'static>(&mut self, restore: F) {
+        self.term_restore = Some(Box::new(restore));
+    }
+
     /// Share the terminal width with whatever progress bar is installed, so a
     /// resize is picked up on the next repaint.
     pub fn set_progress_columns_handle(&mut self, handle: crate::progress::ColumnsHandle) {
@@ -516,6 +525,12 @@ impl Transfer {
     }
 
     /// Port of Go `resetTerm` (without the Windows console dance).
+    /// Port of Go `resetTerm`.
+    ///
+    /// The first call leaves raw mode first: without that, `\n` is not turned
+    /// into `\r\n` by the tty and the final message staircases (and the shell
+    /// prompt lands on the same line). Go also appends `\r\n` and re-shows the
+    /// cursor, which the progress bar hid.
     fn reset_term(&mut self, msg: &str, ignorable: bool) {
         let msg = msg.replace("\r\n", "\n");
         if self.term_reseted {
@@ -527,13 +542,14 @@ impl Transfer {
             return;
         }
         self.term_reseted = true;
-        let msg = if affected_by_windows() {
-            format!("\x1b[H\x1b[2J\x1b[?1049l{}", msg.replace('\n', "\r\n"))
-        } else {
-            format!("\x1b[u\x1b[0J{msg}")
-        };
-        print!("{msg}");
+        if let Some(restore) = self.term_restore.take() {
+            restore();
+        }
+        print!("{}", term_reset_output(&msg, affected_by_windows()));
         let _ = std::io::stdout().flush();
+        if self.config.tmux_output_junk {
+            crate::tmux::tmux_refresh_client();
+        }
     }
 
     pub fn config(&self) -> &TransferConfig {
@@ -1421,6 +1437,20 @@ impl Transfer {
         }
         let file = self.do_create_file(&full_path, truncate, src_file.perm)?;
         Ok(Created::File(file))
+    }
+}
+
+/// Port of Go `resetTerm`'s first-call output: leave the alternate screen (or
+/// Windows console), print the message, end the line and show the cursor again
+/// (the progress bar hid it).
+pub fn term_reset_output(msg: &str, windows: bool) -> String {
+    if windows {
+        format!(
+            "\x1b[H\x1b[2J\x1b[?1049l{}\r\n\x1b[?25h",
+            msg.replace('\n', "\r\n")
+        )
+    } else {
+        format!("\x1b[u\x1b[0J{msg}\r\n\x1b[?25h")
     }
 }
 
