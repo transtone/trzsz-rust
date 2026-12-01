@@ -38,6 +38,25 @@ fn install_progress(transfer: &mut Transfer, quiet: bool) {
     )));
 }
 
+/// Tunnel listener for this process, if enabled.
+///
+/// The tunnel moves the protocol onto a TCP stream (much faster than the
+/// terminal), but our implementation still hangs against a real peer, so it is
+/// opt-in for now: without a port in the trigger the client keeps using the
+/// plain stream, which interoperates correctly.
+///
+/// Enable with `TRZSZ_TUNNEL=1`. See `tests/tunnel.rs` and RUST_PORT_PLAN.md.
+fn tunnel_listener() -> Option<(std::net::TcpListener, u16)> {
+    let enabled = matches!(
+        std::env::var("TRZSZ_TUNNEL").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    );
+    if !enabled {
+        return None;
+    }
+    Transfer::listen_for_tunnel()
+}
+
 /// Port of Go `baseArgs` → `sendConfig` knobs.
 fn send_config_options(
     base: &BaseArgs,
@@ -87,12 +106,21 @@ fn unique_id(windows: bool) -> i128 {
 fn spawn_input_pump(transfer: &Transfer) {
     let sender = transfer.buffer_sender();
     std::thread::spawn(move || {
+        crate::filter::debug_log("pump: started");
         let mut stdin = std::io::stdin();
         let mut buf = vec![0u8; 16 * 1024];
         loop {
             match stdin.read(&mut buf) {
-                Ok(0) | Err(_) => return,
+                Ok(0) => {
+                    crate::filter::debug_log("pump: eof");
+                    return;
+                }
+                Err(e) => {
+                    crate::filter::debug_log(&format!("pump: error {e}"));
+                    return;
+                }
                 Ok(n) => {
+                    crate::filter::debug_log(&format!("pump: read {n}"));
                     if sender.send(buf[..n].to_vec()).is_err() {
                         return;
                     }
@@ -214,7 +242,8 @@ pub fn trz_main(mut args: TrzArgs) -> i32 {
         "R"
     };
     let id = unique_id(cfg!(windows));
-    let tunnel = Transfer::listen_for_tunnel();
+    let tunnel = tunnel_listener();
+
     // Raw mode goes on *before* the trigger is printed: the client answers the
     // trigger immediately, and a console with echo still on would echo that
     // answer back into our protocol stream. Go's `MakeRaw` runs one line later
@@ -336,7 +365,7 @@ pub fn tsz_main(mut args: TszArgs) -> i32 {
     }
 
     let id = unique_id(cfg!(windows));
-    let tunnel = Transfer::listen_for_tunnel();
+    let tunnel = tunnel_listener();
     // See `trz_main`: raw mode before the trigger, so no echo leaks back in.
     let _raw = RawModeGuard::new();
     print_trigger("S", id, tunnel.as_ref().map(|(_, port)| *port).unwrap_or(0));

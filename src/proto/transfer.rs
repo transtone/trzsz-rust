@@ -334,17 +334,24 @@ impl Transfer {
                 Ok((stream, _)) => stream,
                 Err(_) => return,
             };
+            crate::filter::debug_log("tunnel: accepted");
             let mut buf = [0u8; 100];
             let n = match stream.read(&mut buf) {
                 Ok(n) => n,
                 Err(_) => return,
             };
             if String::from_utf8_lossy(&buf[..n]) != client_hello {
+                crate::filter::debug_log(&format!(
+                    "tunnel: bad hello {:?} != {client_hello:?}",
+                    String::from_utf8_lossy(&buf[..n])
+                ));
                 return;
             }
             if stream.write_all(server_hello.as_bytes()).is_err() {
+                crate::filter::debug_log("tunnel: hello write failed");
                 return;
             }
+            crate::filter::debug_log("tunnel: handshake done");
             // Protocol lines already travel over the tunnel while `recv_action`
             // is still reading (the peer sends `ACT` through it), so pump the
             // input right away.
@@ -396,13 +403,24 @@ impl Transfer {
         let reader = stream
             .try_clone()
             .map_err(|e| TrzszError::simple(e.to_string()))?;
+        self.set_tunnel_writer(stream)?;
+        spawn_tunnel_reader(reader, self.buffer.sender());
+        Ok(())
+    }
+
+    /// Swap only the writer: the reader is already pumping into the buffer.
+    ///
+    /// Go starts `wrapTransferInput` once, at handshake time (
+    /// `acceptOnTunnel` / `connectToTunnel`), and `recvAction` merely does
+    /// `t.writer = *t.tunnelConn`. Starting a second reader here splits the
+    /// stream between two threads and corrupts the protocol order.
+    fn set_tunnel_writer(&mut self, stream: std::net::TcpStream) -> Result<(), TrzszError> {
         self.tunnel_stream = Some(
             stream
                 .try_clone()
                 .map_err(|e| TrzszError::simple(e.to_string()))?,
         );
         self.writer = Box::new(stream);
-        spawn_tunnel_reader(reader, self.buffer.sender());
         Ok(())
     }
 
@@ -630,6 +648,12 @@ impl Transfer {
 
     /// Port of Go `writeAll`.
     pub fn write_all(&mut self, buf: &[u8]) -> Result<(), TrzszError> {
+        crate::filter::debug_log(&format!(
+            "write {} bytes (tunnel={}): {:?}",
+            buf.len(),
+            self.tunnel_connected,
+            String::from_utf8_lossy(&buf[..buf.len().min(60)])
+        ));
         // In tmux control mode the bytes travel as `send` commands (Go
         // `tmuxccWriteAll`), unless a tunnel bypasses tmux.
         if !self.tmux_pane_id.is_empty() && !self.tunnel_connected {
@@ -1040,12 +1064,15 @@ impl Transfer {
             .map_err(|e| TrzszError::simple(format!("Invalid action: {e}")))?;
         if action.tunnel_connected {
             self.tunnel_connected = true;
+            crate::filter::debug_log("tunnel: ACT says connected, taking the stream");
             let stream = self
                 .tunnel_rx
                 .take()
                 .and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok())
                 .ok_or_else(|| TrzszError::simple("The tunnel connection is nil"))?;
-            self.attach_tunnel(stream)?;
+            // `accept_on_tunnel` already pumps this stream into the buffer.
+            self.set_tunnel_writer(stream)?;
+            crate::filter::debug_log("tunnel: writer switched");
         }
         self.config.newline = action.newline.clone();
         if self.tunnel_connected {
@@ -1516,6 +1543,7 @@ fn spawn_tunnel_reader(
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => return,
                 Ok(n) => {
+                    crate::filter::debug_log(&format!("tunnel reader: {n} bytes"));
                     if sender.send(buf[..n].to_vec()).is_err() {
                         return;
                     }
