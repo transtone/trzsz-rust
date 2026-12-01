@@ -237,8 +237,10 @@ src/
 
 ### 仍缺（另行评估）
 
-- 没有已知的功能代码缺口：第 1–9 项均已实现（客户端隧道、路径选择器、resize 自适应、拖拽回显与白名单、tmux -CC 拖拽 / 剪贴板去重 / Warp 延迟、库 API 补齐、wrapper 信号、zmodem 光标）。
-- 剩余项均为**环境验证**，见第 9 节“未完成 / 待环境验证”（真 `tmux -CC`、lrzsz 实传、真 SSH 跳板、真拖拽、FreeBSD 编译验证、macOS 实跑）。
+- **隧道（tunnel）链路不可用**：用 tssh 内嵌的 trzsz-go 库真机对拍，开 tunnel 时 `Receive data timeout`（Go 服务端 + 同一客户端则 OK）；关掉 tunnel 后上传/下载双向逐字节一致。因此 `trz`/`tsz` 目前**默认不广播 tunnel 端口**（`TRZSZ_TUNNEL=1` 才开），客户端自动退回普通流。复现用例：`tests/tunnel.rs`（`#[ignore]`）。定位线索：接收端已能从隧道读到 `ACT` 并切写端，之后双方都看不到对方的行。
+- 其余功能代码缺口已清（第 1–9 项）。
+- 剩下的是**环境验证**，见第 9 节“未完成 / 待环境验证”（真 `tmux -CC`、lrzsz 实传、真 SSH 跳板、真拖拽、FreeBSD 编译验证、macOS 实跑）。
+- tssh（Go）的 Rust 化分析见 [TSH_PORT_PLAN.md](TSH_PORT_PLAN.md)，等本仓收尾后启动。
 
 ## 10. 覆盖率补齐计划（最后 20–25%）—— **已执行完毕，WP1–WP8 全部落地**
 
