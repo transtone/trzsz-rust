@@ -104,12 +104,14 @@ Cross builds (aarch64, musl, FreeBSD) go through `cross`, so they run on
 ## Limitations
 
 - **zellij**: a zellij pane parses every byte the program writes through its own
-  VT emulator and re-renders it (`zellij-server/src/panes/terminal_pane.rs`),
-  and it has no raw passthrough. The trzsz protocol stream cannot survive that,
-  so `trz` / `tsz` only work in a plain ssh shell or inside tmux (tmux works
-  because trzsz writes to the tmux client's tty, or uses `-CC` control mode).
-  The binaries print a warning when `ZELLIJ` is set. The Go implementation has
-  the same limitation.
+  VT emulator and re-renders it (`zellij-server/src/panes/terminal_pane.rs`), so
+  the terminal stream is not byte-transparent. Transfers still work because the
+  data travels over the tunnel and only the short `ACT` / `CFG` lines cross the
+  pane — confirmed on a real zellij session with v1.2.5. With the tunnel off
+  (`TRZSZ_TUNNEL=0`) or a client that cannot dial it, the transfer stalls, and
+  `trz` / `tsz` print a warning when `ZELLIJ` is set.
+  tmux needs no tunnel: trzsz bypasses it (writes to the tmux client's tty, or
+  uses `-CC` control mode).
 - **tunnel**: on by default (the peer only uses it when it can dial through the
   session, as tssh does; others ignore the advertised port). Set
   `TRZSZ_TUNNEL=0` to disable. Verified against the Go client library both ways

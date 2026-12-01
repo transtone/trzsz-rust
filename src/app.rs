@@ -139,22 +139,24 @@ fn install_console() {
 }
 
 /// zellij feeds every pane byte through its own VT parser and re-renders it
-/// (`zellij-server/src/panes/terminal_pane.rs` → `vt_parser::Parser::feed`), and
-/// offers no raw passthrough. The protocol stream therefore never arrives
-/// intact, in this implementation or in the Go one.
+/// (`zellij-server/src/panes/terminal_pane.rs` → `vt_parser::Parser::feed`); it
+/// has no raw passthrough, so the terminal stream is not byte-transparent.
 ///
-/// tmux works because trzsz bypasses it (`checkTmux`: write to the tmux client's
-/// tty, or `-CC` control mode); zellij gives a pane no such handle.
+/// That is fine for the tunnel (data goes over TCP; only the short `ACT` / `CFG`
+/// lines cross the pane, and those survive the re-render), which is why zellij
+/// works with the tunnel on. Without one (`TRZSZ_TUNNEL=0`, or a client that
+/// cannot dial) the transfer stalls, so say that up front instead of letting the
+/// user wait for a timeout.
 pub fn zellij_warning(zellij: Option<String>, session: Option<String>) -> Option<String> {
     let zellij = zellij?;
     let name = session
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| zellij.clone());
     Some(format!(
-        "trzsz: running inside zellij (session {name}). zellij re-renders every pane byte\r\n\
-         through its own VT parser, so the trzsz protocol cannot survive it, in this\r\n\
-         implementation or in the Go one. Run trz / tsz outside zellij (a plain ssh\r\n\
-         shell, or tmux if you need a multiplexer)."
+        "trzsz: running inside zellij (session {name}). zellij re-renders pane output, so the\r\n\
+         terminal stream is not byte-transparent: transfers work through the tunnel\r\n\
+         (the default), but stall if it is disabled (TRZSZ_TUNNEL=0) or the client\r\n\
+         cannot dial it. In that case run trz / tsz outside zellij."
     ))
 }
 

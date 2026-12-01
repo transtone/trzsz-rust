@@ -250,7 +250,7 @@ src/
 14. **raw mode 在打印 trigger 之前开**（Go 是在下一行 `MakeRaw`）。否则控制台仍开 echo，会把客户端的 `#ACT:` 回显进协议流，握手卡死。已在本机 Windows 上复现并修复。
 15. **服务端不画进度条**（1.2.3）。Go 只在客户端（`filter.clientOut`）画画；我们曾经在 `trz`/`tsz` 的 stdout（即协议流）上画，`\x1b[?25l` 粘到 `#SUCC:` 前面，真机客户端直接报 `[TrzszError] [?25l#SUCC:`。回归用例：`tests/proto_stream.rs`。
 16. **tunnel 默认开启**（`TRZSZ_TUNNEL=0` 可关）。曾经的 hang 是两个 bug：① `recvAction` 又启动了一个隧道 reader，两个线程抢同一个 TCP 流，分片乱序；② Windows 方言下 `ACT` 尾部的 `!` 没被剥。现在只启动一个 reader（`accept_on_tunnel`）+ `recv_check` 剥尾随 `!`，已与 Go 客户端库双向对拍（200 KB / 2 MB，上传下载均 hash 一致）。客户端没有 tunnel connector（如我们的 `trzsz` CLI）时会忽略广播的端口，自动退回终端流。
-17. **zellij 里无法工作**（与 Go 同病）：zellij 的 pane 把所有输出送给自己的 VT 解析器再重绘（`zellij-server/src/panes/terminal_pane.rs` → `vt_parser::Parser::feed`），没有 raw passthrough；协议流穿不过去。tmux 能行是因为 trzsz 主动绕过它（写 tmux client tty / `-CC` 控制模式），zellij 面板拿不到这样的句柄。已在 `trz`/`tsz` 启动时检测 `ZELLIJ` 并给出明确警告（1.2.4），免得用户在 pane 里静默失败。
+17. **zellij：靠隧道可用**（2026-12 真机确认，1.2.5）。zellij 的 pane 把所有输出送进自己的 VT 解析器再重绘（`zellij-server/src/panes/terminal_pane.rs` → `vt_parser::Parser::feed`），终端流不是字节透明的；但数据走隧道（TCP），只有 `ACT`/`CFG` 两条短行跨 pane，能活下来。**关掉隧道（`TRZSZ_TUNNEL=0`）或客户端无法 dial 时会卡到超时** —— 所以 `trz`/`tsz` 检测到 `ZELLIJ` 时打一行警告（1.2.4 起，1.2.6 起文案改为“依赖隧道”）。tmux 不需要隧道：trzsz 主动绕过它（写 tmux client tty / `-CC` 控制模式）。
 
 ### 仍缺（另行评估）
 
