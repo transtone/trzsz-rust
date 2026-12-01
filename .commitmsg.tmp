@@ -1,0 +1,16 @@
+fix(ci): only run --version where the packaged binary can actually run
+
+The v1.2.1 run failed four targets (aarch64 linux gnu/musl, aarch64 windows,
+freebsd) with "cannot execute binary file: Exec format error" / exit 127: the
+packaging step executed cross-built binaries on the x86_64 runner.
+
+The check now runs only for archives that can execute on the runner (host
+arch match, plus the static x86_64-musl and the Windows x86/x64 builds); for
+cross builds it skips --version and asserts the machine type with `file`
+instead (x86-64 spelled with a dash, Windows targets skipped since Git Bash
+has no `file`). `if` is used instead of `&&` there, because a failing test
+under `set -e` aborted the step.
+
+Verified by extracting the step and running it for all ten targets against
+stub build outputs and a stub `file`: 10/10 package, none execute a foreign
+binary.

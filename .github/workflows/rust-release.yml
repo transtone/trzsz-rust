@@ -122,10 +122,45 @@ jobs:
             cp "$src" "dist/${name}/"
           done
           cp LICENSE README.md README.cn.md DEVELOPMENT.md "dist/${name}/"
-          # Sanity check: the packaged binaries run.
-          "./dist/${name}/trz${ext}" --version
-          "./dist/${name}/tsz${ext}" --version
-          "./dist/${name}/trzsz${ext}" --version
+          # Sanity check, but only where the archive can actually run on this
+          # runner: cross-built binaries die with "Exec format error".
+          runnable=false
+          host_arch="$(uname -m)"
+          # `if` instead of `&&`: a failing test under `set -e` would abort the step.
+          case "${{ matrix.target }}" in
+            x86_64-unknown-linux-gnu|x86_64-unknown-linux-musl)
+              # musl is statically linked, so it runs on the glibc runner too.
+              if [ "$host_arch" = "x86_64" ]; then runnable=true; fi ;;
+            x86_64-pc-windows-msvc|i686-pc-windows-msvc)
+              runnable=true ;;
+            aarch64-apple-darwin)
+              if [ "$host_arch" = "arm64" ]; then runnable=true; fi ;;
+            x86_64-apple-darwin)
+              if [ "$host_arch" = "x86_64" ]; then runnable=true; fi ;;
+          esac
+          if [ "$runnable" = true ]; then
+            for bin in trz tsz trzsz; do
+              "dist/${name}/${bin}${ext}" --version
+            done
+          else
+            echo "skipping --version: ${{ matrix.target }} cannot run on ${host_arch}"
+            case "${{ matrix.target }}" in
+              *windows*)
+                # No `file` in the Git Bash image; the size check is enough here.
+                echo "cross check skipped for a Windows target" ;;
+              *)
+                # Cross builds still have to be the right machine type (`file`
+                # spells x86_64 as `x86-64`).
+                backend="$(echo "${{ matrix.target }}" | cut -d- -f1)"
+                arch_pattern="$backend"
+                if [ "$backend" = "x86_64" ]; then arch_pattern="x86[-_]64"; fi
+                for bin in trz tsz trzsz; do
+                  desc="$(file "dist/${name}/${bin}${ext}")"
+                  echo "$desc" | grep -Eqi "$arch_pattern" \
+                    || { echo "wrong machine type: $desc"; exit 1; }
+                done ;;
+            esac
+          fi
           cd dist
           if [ "${{ matrix.archive }}" = "zip" ]; then
             7z a "${name}.zip" "${name}" >/dev/null
