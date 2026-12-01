@@ -248,6 +248,7 @@ src/
 14. **raw mode 在打印 trigger 之前开**（Go 是在下一行 `MakeRaw`）。否则控制台仍开 echo，会把客户端的 `#ACT:` 回显进协议流，握手卡死。已在本机 Windows 上复现并修复。
 15. **服务端不画进度条**（1.2.3）。Go 只在客户端（`filter.clientOut`）画画；我们曾经在 `trz`/`tsz` 的 stdout（即协议流）上画，`\x1b[?25l` 粘到 `#SUCC:` 前面，真机客户端直接报 `[TrzszError] [?25l#SUCC:`。回归用例：`tests/proto_stream.rs`。
 16. **tunnel 默认不广播端口**（`TRZSZ_TUNNEL=1` 才开）。目前开隧道会与 Go/tssh 客户端互相卡住（`tests/tunnel.rs` 可复现），关掉后与 Go 双向互通。
+17. **zellij 里无法工作**（与 Go 同病）：zellij 的 pane 把所有输出送给自己的 VT 解析器再重绘（`zellij-server/src/panes/terminal_pane.rs` → `vt_parser::Parser::feed`），没有 raw passthrough；协议流穿不过去。tmux 能行是因为 trzsz 主动绕过它（写 tmux client tty / `-CC` 控制模式），zellij 面板拿不到这样的句柄。已在 `trz`/`tsz` 启动时检测 `ZELLIJ` 并给出明确警告（1.2.4），免得用户在 pane 里静默失败。
 
 ### 仍缺（另行评估）
 

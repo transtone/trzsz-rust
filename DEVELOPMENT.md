@@ -101,6 +101,19 @@ when the tag does not match the version in `Cargo.toml`.
 Cross builds (aarch64, musl, FreeBSD) go through `cross`, so they run on
 `ubuntu-latest` with Docker.
 
+## Limitations
+
+- **zellij**: a zellij pane parses every byte the program writes through its own
+  VT emulator and re-renders it (`zellij-server/src/panes/terminal_pane.rs`),
+  and it has no raw passthrough. The trzsz protocol stream cannot survive that,
+  so `trz` / `tsz` only work in a plain ssh shell or inside tmux (tmux works
+  because trzsz writes to the tmux client's tty, or uses `-CC` control mode).
+  The binaries print a warning when `ZELLIJ` is set. The Go implementation has
+  the same limitation.
+- **tunnel**: `trz` / `tsz` announce a tunnel port only with `TRZSZ_TUNNEL=1`;
+  the tunnel still hangs against a Go peer (`tests/tunnel.rs`), so the terminal
+  stream is used by default.
+
 ## Tests
 
 ```bash

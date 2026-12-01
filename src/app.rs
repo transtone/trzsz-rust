@@ -121,6 +121,32 @@ fn install_console() {
         let _ = console::setup_virtual_terminal();
         console::setup_console_output();
     }
+    if let Some(warning) = zellij_warning(
+        std::env::var("ZELLIJ").ok(),
+        std::env::var("ZELLIJ_SESSION_NAME").ok(),
+    ) {
+        eprintln!("{warning}");
+    }
+}
+
+/// zellij feeds every pane byte through its own VT parser and re-renders it
+/// (`zellij-server/src/panes/terminal_pane.rs` → `vt_parser::Parser::feed`), and
+/// offers no raw passthrough. The protocol stream therefore never arrives
+/// intact, in this implementation or in the Go one.
+///
+/// tmux works because trzsz bypasses it (`checkTmux`: write to the tmux client's
+/// tty, or `-CC` control mode); zellij gives a pane no such handle.
+pub fn zellij_warning(zellij: Option<String>, session: Option<String>) -> Option<String> {
+    let zellij = zellij?;
+    let name = session
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| zellij.clone());
+    Some(format!(
+        "trzsz: running inside zellij (session {name}). zellij re-renders every pane byte\r\n\
+         through its own VT parser, so the trzsz protocol cannot survive it, in this\r\n\
+         implementation or in the Go one. Run trz / tsz outside zellij (a plain ssh\r\n\
+         shell, or tmux if you need a multiplexer)."
+    ))
 }
 
 /// Port of Go `handleServerSignal`: SIGINT / SIGTERM stop the transfer instead
