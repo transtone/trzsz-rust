@@ -296,11 +296,17 @@ impl TrzszFilter {
         if let Ok(mut slot) = self.one_time_result.lock() {
             *slot = Some(tx.clone());
         }
+        let armed = Arc::clone(&self.one_time_result);
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(10));
-            let _ = tx.try_send(Err(TrzszError::simple(
-                "the upload did not start, possibly because trzsz is not installed or trz is not found on the server",
-            )));
+            // Only complain when the queued upload was never picked up; a real
+            // run takes the sender out of the slot and reports its own result.
+            let Ok(mut slot) = armed.lock() else { return };
+            if let Some(tx) = slot.take() {
+                let _ = tx.try_send(Err(TrzszError::simple(
+                    "the upload did not start, possibly because trzsz is not installed or trz is not found on the server",
+                )));
+            }
         });
         Ok(rx)
     }
@@ -397,23 +403,25 @@ impl TrzszFilter {
 
             let control = self.active_control.lock().expect("control lock").clone();
             if let Some(control) = control {
-                if control.buffer_sender().send(chunk.to_vec()).is_err() {
-                    break;
+                // Hand the chunk to a live transfer. The send fails once the
+                // worker is gone — that used to end the whole loop and freeze
+                // the session right after a transfer.
+                let live = !worker.as_ref().is_some_and(|handle| handle.is_finished())
+                    && control.buffer_sender().send(chunk.to_vec()).is_ok();
+                if live {
+                    continue;
                 }
-                // Finish the hand-off once the client thread is done.
-                if worker.as_ref().is_some_and(|handle| handle.is_finished())
-                    && let Some(handle) = worker.take()
-                {
+                if let Some(handle) = worker.take() {
                     let result = handle.join().unwrap_or_else(|_| {
                         Err(TrzszError::simple("client transfer thread panicked"))
                     });
-                    *self.active_control.lock().expect("control lock") = None;
                     debug_log(&format!("worker done: {result:?}"));
                     if let Err(e) = result {
                         write_client(&client_out, format!("\r\ntrzsz: {e}\r\n").as_bytes());
                     }
                 }
-                continue;
+                *self.active_control.lock().expect("control lock") = None;
+                // Fall through: this chunk is ordinary terminal output.
             }
 
             // A running zmodem client swallows the server output.
@@ -478,8 +486,21 @@ impl TrzszFilter {
                     );
                 }
                 *self.active_control.lock().expect("control lock") = Some(control);
+                let one_time = Arc::clone(&self.one_time_result);
                 worker = Some(std::thread::spawn(move || {
-                    run_client(&mut transfer, &trigger, &config)
+                    let result = run_client(&mut transfer, &trigger, &config);
+                    // Go `setOneTimeUploadResult`: the queued upload reports here,
+                    // so the 10 s "did not start" timer must not also fire.
+                    if let Ok(mut slot) = one_time.lock()
+                        && let Some(tx) = slot.take()
+                    {
+                        let report = match &result {
+                            Ok(_) => Ok(()),
+                            Err(e) => Err(TrzszError::simple(e.to_string())),
+                        };
+                        let _ = tx.try_send(report);
+                    }
+                    result
                 }));
                 continue;
             }
