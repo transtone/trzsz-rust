@@ -169,7 +169,7 @@ src/
 2. `-z/--zmodem` 保持 exec 外部 lrzsz，与 Go 行为一致。
 3. 平台矩阵对齐 `.goreleaser.yaml`（linux / darwin / windows / freebsd，`amd64`/`arm64`/`386`/`arm`），不含 Android 以外的裁剪。
 4. 库嵌入 API 对等（`TrzszFilter` + `TrzszOptions` + `SetTunnelConnector` 等），命名不必照抄 Go。
-5. **二进制命名保持 `trz` / `tsz` / `trzsz`**（2026-12 定）：不改 `rz`/`sz`，因为它们是 lrzsz 的命令名 —— 改了会让 `-z` 拉起自己，也会破坏 Xshell/SecureCRT 内置 ZMODEM（它们在远端执行 `sz`/`rz`）。`trzsz` / `tssh` 名字无冲突，但一并保持现状不拆分。将来 tssh 的 Rust 移植定名 `rssh`（见 `TSH_PORT_PLAN.md`）。协议串（`::TRZSZ:TRANSFER:`、`::TRZSZ::CLIENT::HELLO::`、`<ENABLE_TRZSZ_TRACE_LOG>`、`[TrzszError]`）永远不改，否则与 Go 版不互通。
+5. **二进制命名保持 `trz` / `tsz` / `trzsz`**（2026-12 定）：不改 `rz`/`sz`，因为它们是 lrzsz 的命令名 —— 改了会让 `-z` 拉起自己，也会破坏 Xshell/SecureCRT 内置 ZMODEM（它们在远端执行 `sz`/`rz`）。`trzsz` / `tssh` 名字无冲突，但一并保持现状不拆分。将来 tssh 的 Rust 移植命名待定（见 `TSH_PORT_PLAN.md`）。协议串（`::TRZSZ:TRANSFER:`、`::TRZSZ::CLIENT::HELLO::`、`<ENABLE_TRZSZ_TRACE_LOG>`、`[TrzszError]`）永远不改，否则与 Go 版不互通。
 
 仅剩 2 个执行顺序问题（不改变最终功能）：
 1. Windows 支持放在 P1 就打通，还是 P3 收口？（计划默认 P3，P1 只用 `#[cfg]` 留出接口。）
@@ -193,32 +193,25 @@ src/
 | WP5 | `checkTmux`、状态栏 interval 保/还原、`%output`/`%begin%end` 帧、`send -lt/-t` 写出、ack 匹配 | `comm.go`、`tmuxcc.go` |
 | WP6 | relay 状态机（Standby/Handshaking/Transferring）、`resetToStandby`、tunnel hello + 双向管道、`SetTransferStateCallback` | `relay.go` |
 | WP7 | 可嵌入 `TrzszFilter`（全套 `Set*`/`UploadFiles`/`Stop`/`Close`）、`examples/ssh_client.rs` | `filter.go`、`examples/ssh_client.go` |
-| WP8 | CI 三平台 `--all-targets` + Go 互操作 job + FreeBSD check、release 矩阵、`DEVELOPMENT.md` | `.github/workflows`、文档 |
+| WP8 | CI 三平台 `--all-targets` + FreeBSD check、release 矩阵、`DEVELOPMENT.md` | `.github/workflows`、文档 |
 
-实测统计（2026-11）：**161 个测试**（160 通过 + 1 ignored，仅 Windows 下跳过 `cygpath` stub）、`~11k 行`src/` + `2.4k 行`tests/`。
+实测统计（2026-12）：**172 个测试**（171 通过 + 1 ignored，仅 Windows 下跳过 `cygpath` stub）、`~12k 行`src/` + `2.6k 行`tests/`。
 
-### 已用 Go 真机对拍的路径
+> 本仓是**独立的 Rust 实现**。下面提到的 Go 实现只是历史上用来对齐协议的参考（规格来源），**不是依赖、不是构建前置、也不是交付一验收条件**。
 
-- 单文件上传 / 下载（base64 与 Windows `"!\n"` 帧）
-- 目录上传（Rust 归档 → Go `trz` 解包）/ 下载（Go `tsz -d` 归档 → Rust 解包）
-- 断点续传双向（Rust 发送端 / Rust 接收端 各自对 Go）
-- 2 MB 随机数据流式上传（验证流式发送与 Go 接收端的兼容性）
-- 自身 CLI 当服务端（`tests/cli_servers.rs`）
-- **tssh 真机**（2026-12）：Linux 服务器上 `trz` 1.2.3，客户端 tssh（内嵌 **trzsz-go v1.1.8**）经 ssh 上传 zip，一次成功：
-  ```
-  dev@server:~/bin$ ./trz
-  ::TRZSZGO:TRANSFER:R:1.2.3:9610557769000:0
-  Saved 1 file/directory to .
-  - zellij.zip
-  dev@server:~/bin$
-  ```
-- **tssh 库对拍**（本机 harness，取 tssh 的 `go.mod` 里同一版本 `v1.2.1-0.20261024075151`）：
-  - Go 客户端 → Rust `trz` 上传 200 KB 随机数据：OK，hash 一致
-  - Rust `tsz` → Go 客户端下载 200 KB：OK，hash 一致
-  - **tunnel 开**：200 KB 与 2 MB 的上传、下载共四组全部 hash 一致（`tests/tunnel.rs` + `tools/gointerop/`）
-  - tunnel 关（`TRZSZ_TUNNEL=0`）：同样的四组也全部一致（退回终端流）
+### 已验证的传输路径
 
-对拍方法：历史上的 Go 对拍靠 `TRZSZ_GO_TRZ` / `TRZSZ_GO_TSZ`；现已改为同一套测试用例直接拉起本仓新构建的 `trz` / `tsz` 作为服务端（`tests/interop_files.rs`、`interop_directory.rs`、`interop_resume.rs`），无需任何外部实现。
+以下均由本仓自己的二进制跑通（`tests/interop_files.rs`、`interop_directory.rs`、`interop_resume.rs`、`cli_servers.rs`、`proto_stream.rs`、`tunnel.rs`、`wrapper_e2e.rs`）：
+
+- 单文件上传 / 下载（base64 与二进制帧）
+- 目录上传 / 下载（归档流）
+- 断点续传双向
+- 2 MB 随机数据流式传输
+- 隧道（tunnel）双向，200 KB 与 2 MB
+- pty 包装器端到端（`trzsz <cmd>`）
+- **真机**（2026-12，Linux 服务器 + tssh 客户端）：1.2.3 在 **tmux** 内上传 zip 一次成功；1.2.5 在 **zellij** 内也能用（数据走隧道）。
+
+协议兼容性（与其它 trzsz 实现的互通）另见第 1 节“兼容性约束”：字节级握手、行协议、转义与压缩都必须保持不变，这是对内的硬约束，不靠外部实现来验收。
 
 ### 未完成 / 待环境验证
 
@@ -230,7 +223,8 @@ src/
 | ~~`trzsz <cmd>` 的 pty 端到端~~ | **已解决**：Windows 改用 `conpty` 后端（与 Go 同一个 `UserExistsError/conpty` 设计的 Rust 版），子进程退出后 `PtyControl::close()` 主动释放 pseudoconsole，读端才会 EOF。`tests/wrapper_e2e.rs` 的上传/下载两条端到端已从 `#[ignore]` 转正并在 Windows 本地跑通。 |
 | 真实拖拽事件 | 代码路径用构造字节串 + stub 覆盖；真拖拽需手测 |
 | FreeBSD 编译验证 | 本机 rustup 镜像缺 `rust-std-x86_64-unknown-freebsd`，已在 CI job 中跑 |
-| Go 互操作实测 | 本机无 Go 工具链，CI 的 `rust-interop-go` job 负责 |
+| macOS 实跑 | CI 只做 build/test，未在真机上验证 |
+| 库示例 `examples/ssh_client.rs` | 能编译，但跑通需要一台可 ssh 的机器 |
 
 ### 已知偏差（有意为之，均记录在代码注释）
 
@@ -249,7 +243,7 @@ src/
 13. **Windows 的 pty 后端是 `conpty` crate**（Go 用 `github.com/UserExistsError/conpty`），Unix 仍用 `portable-pty`；两者统一在 `PtyControl`（resize / kill / wait / close）后面。`portable-pty` 的 ConPTY 读端在子进程退出后不 EOF，又无法主动关闭，所以换掉。
 14. **raw mode 在打印 trigger 之前开**（Go 是在下一行 `MakeRaw`）。否则控制台仍开 echo，会把客户端的 `#ACT:` 回显进协议流，握手卡死。已在本机 Windows 上复现并修复。
 15. **服务端不画进度条**（1.2.3）。Go 只在客户端（`filter.clientOut`）画画；我们曾经在 `trz`/`tsz` 的 stdout（即协议流）上画，`\x1b[?25l` 粘到 `#SUCC:` 前面，真机客户端直接报 `[TrzszError] [?25l#SUCC:`。回归用例：`tests/proto_stream.rs`。
-16. **tunnel 默认开启**（`TRZSZ_TUNNEL=0` 可关）。曾经的 hang 是两个 bug：① `recvAction` 又启动了一个隧道 reader，两个线程抢同一个 TCP 流，分片乱序；② Windows 方言下 `ACT` 尾部的 `!` 没被剥。现在只启动一个 reader（`accept_on_tunnel`）+ `recv_check` 剥尾随 `!`，已与 Go 客户端库双向对拍（200 KB / 2 MB，上传下载均 hash 一致）。客户端没有 tunnel connector（如我们的 `trzsz` CLI）时会忽略广播的端口，自动退回终端流。
+16. **tunnel 默认开启**（`TRZSZ_TUNNEL=0` 可关）。曾经的 hang 是两个 bug：① `recvAction` 又启动了一个隧道 reader，两个线程抢同一个 TCP 流，分片乱序；② Windows 方言下 `ACT` 尾部的 `!` 没被剥。现在只启动一个 reader（`accept_on_tunnel`）+ `recv_check` 剥尾随 `!`，回归用例 `tests/tunnel.rs`。客户端没有 tunnel connector（如我们的 `trzsz` CLI）时会忽略广播的端口，自动退回终端流。
 17. **zellij：靠隧道可用**（2026-12 真机确认，1.2.5）。zellij 的 pane 把所有输出送进自己的 VT 解析器再重绘（`zellij-server/src/panes/terminal_pane.rs` → `vt_parser::Parser::feed`），终端流不是字节透明的；但数据走隧道（TCP），只有 `ACT`/`CFG` 两条短行跨 pane，能活下来。**关掉隧道（`TRZSZ_TUNNEL=0`）或客户端无法 dial 时会卡到超时** —— 所以 `trz`/`tsz` 检测到 `ZELLIJ` 时打一行警告（1.2.4 起，1.2.6 起文案改为“依赖隧道”）。tmux 不需要隧道：trzsz 主动绕过它（写 tmux client tty / `-CC` 控制模式）。
 
 ### 仍缺（另行评估）
@@ -272,7 +266,7 @@ src/
 | `relay` | 45% | 状态机 + tunnel + 回调 |
 | `tmuxcc` | 25% | 帧分类 + 发送 + ack（帧级测试） |
 | 库嵌入 API | 30% | `TrzszFilter` + `examples/ssh_client.rs` |
-| 平台验证 | 仅 Windows 本机 | CI：三平台 + FreeBSD check + Go 互操作 |
+| 平台验证 | 仅 Windows 本机 | CI：三平台 + FreeBSD check |
 
 排序原则：**能在本机闭环的先做**（纯逻辑/可 stub），依赖 tmux、lrzsz、真终端的后置。
 

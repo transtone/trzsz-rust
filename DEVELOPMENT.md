@@ -113,9 +113,8 @@ Cross builds (aarch64, musl, FreeBSD) go through `cross`, so they run on
   tmux needs no tunnel: trzsz bypasses it (writes to the tmux client's tty, or
   uses `-CC` control mode).
 - **tunnel**: on by default (the peer only uses it when it can dial through the
-  session, as tssh does; others ignore the advertised port). Set
-  `TRZSZ_TUNNEL=0` to disable. Verified against the Go client library both ways
-  at 200 KB and 2 MB (`tests/tunnel.rs`, `tools/gointerop/`).
+  session; others ignore the advertised port). Set `TRZSZ_TUNNEL=0` to disable.
+  Covered by `tests/tunnel.rs` (in-process pair, 200 KB and 2 MB).
 
 ## Tests
 
