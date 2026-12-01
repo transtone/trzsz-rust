@@ -1,6 +1,6 @@
 [package]
 name = "trzsz"
-version = "1.2.2"
+version = "1.2.3"
 edition = "2024"
 license = "MIT"
 description = "trzsz — a Rust port of trzsz-go (trz / tsz file transfer over terminals)"
