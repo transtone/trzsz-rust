@@ -455,9 +455,21 @@ impl TrzszFilter {
 
             let mut search = tail.clone();
             search.extend_from_slice(chunk);
-            if let Some(trigger) = parse_trigger(&search) {
-                let trigger_at = find_last(&search, TRIGGER).unwrap_or(search.len());
-                write_client(&client_out, &search[..trigger_at]);
+            // A multiplexer (zellij, tmux with `allow-passthrough` off) re-renders
+            // the pane and can slip escape sequences into the trigger line, so
+            // look for it in the VT100-stripped copy as well.
+            let trigger = parse_trigger(&search).or_else(|| parse_trigger(&trim_vt100(&search)));
+            if let Some(trigger) = trigger {
+                match find_last(&search, TRIGGER) {
+                    Some(at) => write_client(&client_out, &search[..at]),
+                    None => {
+                        // Escapes sit inside the trigger line itself: echo the
+                        // cleaned text instead of cutting the raw stream.
+                        let cleaned = trim_vt100(&search);
+                        let at = find_last(&cleaned, TRIGGER).unwrap_or(cleaned.len());
+                        write_client(&client_out, &cleaned[..at]);
+                    }
+                }
                 debug_log("trigger detected");
                 tail.clear();
 
