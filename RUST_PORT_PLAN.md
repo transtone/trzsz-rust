@@ -203,6 +203,18 @@ src/
 - 断点续传双向（Rust 发送端 / Rust 接收端 各自对 Go）
 - 2 MB 随机数据流式上传（验证流式发送与 Go 接收端的兼容性）
 - 自身 CLI 当服务端（`tests/cli_servers.rs`）
+- **tssh 真机**（2026-12）：Linux 服务器上 `trz` 1.2.3，客户端 tssh（内嵌 **trzsz-go v1.1.8**）经 ssh 上传 zip，一次成功：
+  ```
+  dev@server:~/bin$ ./trz
+  ::TRZSZGO:TRANSFER:R:1.2.3:9610557769000:0
+  Saved 1 file/directory to .
+  - zellij.zip
+  dev@server:~/bin$
+  ```
+- **tssh 库对拍**（本机 harness，取 tssh 的 `go.mod` 里同一版本 `v1.2.1-0.20261024075151`）：
+  - Go 客户端 → Rust `trz` 上传 200 KB 随机数据：OK，hash 一致
+  - Rust `tsz` → Go 客户端下载 200 KB：OK，hash 一致
+  - 开 tunnel（`TRZSZ_TUNNEL=1`）时 hang → 目前默认关闭
 
 对拍方法：历史上的 Go 对拍靠 `TRZSZ_GO_TRZ` / `TRZSZ_GO_TSZ`；现已改为同一套测试用例直接拉起本仓新构建的 `trz` / `tsz` 作为服务端（`tests/interop_files.rs`、`interop_directory.rs`、`interop_resume.rs`），无需任何外部实现。
 
@@ -234,6 +246,8 @@ src/
 12. **Ctrl-C 用字母键而非箭头菜单**已记录在第 8 条；`OneTimeUpload` 的 10 s 超时现在返回结果通道（与 Go 同语义）。
 13. **Windows 的 pty 后端是 `conpty` crate**（Go 用 `github.com/UserExistsError/conpty`），Unix 仍用 `portable-pty`；两者统一在 `PtyControl`（resize / kill / wait / close）后面。`portable-pty` 的 ConPTY 读端在子进程退出后不 EOF，又无法主动关闭，所以换掉。
 14. **raw mode 在打印 trigger 之前开**（Go 是在下一行 `MakeRaw`）。否则控制台仍开 echo，会把客户端的 `#ACT:` 回显进协议流，握手卡死。已在本机 Windows 上复现并修复。
+15. **服务端不画进度条**（1.2.3）。Go 只在客户端（`filter.clientOut`）画画；我们曾经在 `trz`/`tsz` 的 stdout（即协议流）上画，`\x1b[?25l` 粘到 `#SUCC:` 前面，真机客户端直接报 `[TrzszError] [?25l#SUCC:`。回归用例：`tests/proto_stream.rs`。
+16. **tunnel 默认不广播端口**（`TRZSZ_TUNNEL=1` 才开）。目前开隧道会与 Go/tssh 客户端互相卡住（`tests/tunnel.rs` 可复现），关掉后与 Go 双向互通。
 
 ### 仍缺（另行评估）
 
