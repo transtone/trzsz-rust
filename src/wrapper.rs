@@ -195,7 +195,9 @@ pub fn run_client(
     };
 
     transfer.send_action(true, Some(&trigger.version), trigger.win_server)?;
+    debug_step("ACT sent");
     let transfer_config = transfer.recv_config()?;
+    debug_step("CFG received");
 
     // Go `createProgressBar(config.Quiet, config.TmuxPaneColumns)`.
     if !transfer_config.quiet {
@@ -225,7 +227,9 @@ pub fn run_client(
         paths = transfer_config.client_files.clone();
     }
     let mut files = check_paths_readable(&paths, directory)?;
+    debug_step("paths checked");
     let names = transfer.send_files(&mut files)?;
+    debug_step("files sent");
     let message = format_saved_files(&names, "");
     transfer.client_exit(&message)?;
     Ok(message)
@@ -451,4 +455,11 @@ fn spawn_resize_poller(
             }
         }
     });
+}
+
+/// Trace a step of `run_client` when `TRZSZ_DEBUG` is set.
+pub(crate) fn debug_step(step: &str) {
+    if std::env::var("TRZSZ_DEBUG").is_ok() {
+        eprintln!("[trzsz] client: {step}");
+    }
 }

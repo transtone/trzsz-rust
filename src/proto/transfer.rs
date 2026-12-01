@@ -795,7 +795,13 @@ impl Transfer {
         timeout: Option<Duration>,
     ) -> Result<Vec<u8>, TrzszError> {
         self.check_stop()?;
-
+        if std::env::var("TRZSZ_DEBUG").is_ok() {
+            eprintln!(
+                "[trzsz] recv_line: waiting for #{expect_type} (affected={} win_proto={} junk={may_has_junk})",
+                affected_by_windows(),
+                self.windows_protocol
+            );
+        }
         if affected_by_windows() || self.windows_protocol {
             let mut line = match self.buffer.read_line_on_windows(timeout) {
                 Ok(line) => line,
@@ -826,6 +832,13 @@ impl Transfer {
                 return Err(err);
             }
         };
+        if std::env::var("TRZSZ_DEBUG").is_ok() {
+            eprintln!(
+                "[trzsz] recv_line #{expect_type}: {} bytes: {:?}",
+                line.len(),
+                String::from_utf8_lossy(&line)
+            );
+        }
 
         if may_has_junk {
             let needle = format!("#{expect_type}:");
