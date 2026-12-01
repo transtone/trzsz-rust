@@ -169,6 +169,7 @@ src/
 2. `-z/--zmodem` 保持 exec 外部 lrzsz，与 Go 行为一致。
 3. 平台矩阵对齐 `.goreleaser.yaml`（linux / darwin / windows / freebsd，`amd64`/`arm64`/`386`/`arm`），不含 Android 以外的裁剪。
 4. 库嵌入 API 对等（`TrzszFilter` + `TrzszOptions` + `SetTunnelConnector` 等），命名不必照抄 Go。
+5. **二进制命名保持 `trz` / `tsz` / `trzsz`**（2026-12 定）：不改 `rz`/`sz`，因为它们是 lrzsz 的命令名 —— 改了会让 `-z` 拉起自己，也会破坏 Xshell/SecureCRT 内置 ZMODEM（它们在远端执行 `sz`/`rz`）。`trzsz` / `tssh` 名字无冲突，但一并保持现状不拆分。将来 tssh 的 Rust 移植定名 `rssh`（见 `TSH_PORT_PLAN.md`）。协议串（`::TRZSZ:TRANSFER:`、`::TRZSZ::CLIENT::HELLO::`、`<ENABLE_TRZSZ_TRACE_LOG>`、`[TrzszError]`）永远不改，否则与 Go 版不互通。
 
 仅剩 2 个执行顺序问题（不改变最终功能）：
 1. Windows 支持放在 P1 就打通，还是 P3 收口？（计划默认 P3，P1 只用 `#[cfg]` 留出接口。）
