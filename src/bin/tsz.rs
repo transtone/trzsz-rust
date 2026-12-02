@@ -1,11 +1,14 @@
-use trzsz::{TszArgs, tsz_main};
+use std::process::ExitCode;
 
-fn main() {
+use trzsz::{TszArgs, exit_code, tsz_main};
+
+fn main() -> ExitCode {
     let mut args = TszArgs::parse_args();
     if args.version {
         println!("{}", args.version_line());
-        std::process::exit(0);
+        return ExitCode::SUCCESS;
     }
     args.base.normalize();
-    std::process::exit(tsz_main(args));
+    // See `bin/trz.rs`: no `std::process::exit`, so the terminal guards run.
+    exit_code(tsz_main(args))
 }

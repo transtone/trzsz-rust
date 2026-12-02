@@ -181,11 +181,19 @@ fn handle_server_signal(transfer: &Transfer) {
 
 /// Port of Go's `term.MakeRaw` guard in `trz.go` / `tsz.go`: the protocol needs
 /// raw bytes, so a console must not line-buffer or echo them.
-struct RawModeGuard {
+///
+/// It is also the backstop for the terminal hand-back: everything we change
+/// (`raw`, `?25l` cursor, `?7l` autowrap, `SGR` colours, the `\x1b[s` saved
+/// cursor) is restored here in one place, once, on every exit path — normal
+/// return, `?` error, panic unwinding or a signal that stops the transfer.
+struct TerminalGuard {
     enabled: bool,
 }
 
-impl RawModeGuard {
+/// Set by `resetTerm` once it printed its own restore + message.
+static TERM_RESTORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl TerminalGuard {
     fn new() -> Self {
         let enabled = std::io::IsTerminal::is_terminal(&std::io::stdin())
             && crossterm::terminal::enable_raw_mode().is_ok();
@@ -195,13 +203,37 @@ impl RawModeGuard {
     fn enabled(&self) -> bool {
         self.enabled
     }
+
+    /// `resetTerm` already put the terminal back; nothing left to undo.
+    fn mark_restored() {
+        TERM_RESTORED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
-impl Drop for RawModeGuard {
+/// The bytes the guard emits when `resetTerm` never got the chance: attributes
+/// off, autowrap back on, cursor visible, saved cursor restored. Nothing here
+/// moves text, so emitting it twice would still be harmless.
+pub const TERM_HANDBACK: &[u8] = b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[u";
+
+/// What is still owed to the terminal, empty when `resetTerm` ran.
+fn handback_payload(already_restored: bool) -> &'static [u8] {
+    if already_restored { b"" } else { TERM_HANDBACK }
+}
+
+impl Drop for TerminalGuard {
     fn drop(&mut self) {
         if self.enabled {
             let _ = crossterm::terminal::disable_raw_mode();
         }
+        let restored = TERM_RESTORED.swap(true, std::sync::atomic::Ordering::SeqCst);
+        let payload = handback_payload(restored);
+        if payload.is_empty() {
+            return;
+        }
+        use std::io::Write;
+        let mut stdout = std::io::stdout();
+        let _ = stdout.write_all(payload);
+        let _ = stdout.flush();
     }
 }
 
@@ -263,7 +295,7 @@ pub fn trz_main(mut args: TrzArgs) -> i32 {
     // trigger immediately, and a console with echo still on would echo that
     // answer back into our protocol stream. Go's `MakeRaw` runs one line later
     // and gets away with it only through the junk tolerance of `recvCheck`.
-    let _raw = RawModeGuard::new();
+    let _guard = TerminalGuard::new();
     print_trigger(
         mode,
         id,
@@ -274,9 +306,10 @@ pub fn trz_main(mut args: TrzArgs) -> i32 {
     // Leave raw mode before the final message, like Go's `resetTerm` does
     // with `term.Restore`, or the message staircases and the prompt sticks to
     // the last line.
-    if _raw.enabled() {
+    if _guard.enabled() {
         transfer.set_term_restore(|| {
             let _ = crossterm::terminal::disable_raw_mode();
+            TerminalGuard::mark_restored();
         });
     }
     spawn_input_pump(&transfer);
@@ -381,13 +414,14 @@ pub fn tsz_main(mut args: TszArgs) -> i32 {
     let id = unique_id(cfg!(windows));
     let tunnel = tunnel_listener();
     // See `trz_main`: raw mode before the trigger, so no echo leaks back in.
-    let _raw = RawModeGuard::new();
+    let _guard = TerminalGuard::new();
     print_trigger("S", id, tunnel.as_ref().map(|(_, port)| *port).unwrap_or(0));
 
     let mut transfer = Transfer::new(Box::new(std::io::stdout()));
-    if _raw.enabled() {
+    if _guard.enabled() {
         transfer.set_term_restore(|| {
             let _ = crossterm::terminal::disable_raw_mode();
+            TerminalGuard::mark_restored();
         });
     }
     spawn_input_pump(&transfer);
@@ -432,4 +466,35 @@ fn send_files(
     let msg = transfer.recv_exit()?;
     transfer.server_exit(&msg);
     Ok(())
+}
+
+#[cfg(test)]
+mod terminal_handback_tests {
+    use super::{TERM_HANDBACK, handback_payload};
+
+    /// A failed transfer must still hand the terminal back.
+    #[test]
+    fn the_guard_restores_everything_it_touched() {
+        let payload = handback_payload(false);
+        assert_eq!(payload, TERM_HANDBACK);
+        for needed in [
+            b"\x1b[0m".as_slice(), // attributes
+            b"\x1b[?7h",           // autowrap on
+            b"\x1b[?25h",          // cursor visible
+            b"\x1b[u",             // saved cursor (from the trigger's \x1b[s)
+        ] {
+            assert!(
+                payload.windows(needed.len()).any(|w| w == needed),
+                "missing {:?}",
+                String::from_utf8_lossy(needed)
+            );
+        }
+    }
+
+    /// When `resetTerm` printed its own restore we must not move the cursor
+    /// back to the trigger line.
+    #[test]
+    fn nothing_is_sent_twice() {
+        assert!(handback_payload(true).is_empty());
+    }
 }

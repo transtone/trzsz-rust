@@ -148,7 +148,7 @@ fn rust_trz_reports_missing_source() {
         .arg("/definitely/not/here.bin")
         .output()
         .expect("run tsz");
-    assert_eq!(output.status.code(), Some(-1));
+    assert_eq!(output.status.code(), Some(1), "negative codes become 1");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("No such file"), "stderr was {stderr}");
 }

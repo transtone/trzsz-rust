@@ -27,3 +27,13 @@ pub use fork::fork_to_background;
 pub use proto::{TrzszBuffer, TrzszError, TrzszVersion};
 pub use version::{VERSION, version_line};
 pub use wrapper::trzsz_main;
+
+/// The process exit code for an internal `i32` result.
+///
+/// Negative codes become `1`: the binaries return an `ExitCode` instead of
+/// calling `std::process::exit`, so the terminal guards (`Drop`) always run, and
+/// a dropped guard must never turn a failure into success.
+pub fn exit_code(code: i32) -> std::process::ExitCode {
+    let code = u8::try_from(code).unwrap_or(1);
+    std::process::ExitCode::from(code)
+}

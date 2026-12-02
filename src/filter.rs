@@ -889,7 +889,13 @@ fn handle_drag_input(
 
 impl Write for SharedPtyWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        debug_log(&format!("pty-write {}", buf.len()));
+        // The payload matters: a rewritten byte here (a `0x7f` that turns into
+        // `0x08`) shows up in the peer's key bindings, not as a transfer error.
+        debug_log(&format!(
+            "pty-write {}: {:?}",
+            buf.len(),
+            String::from_utf8_lossy(buf)
+        ));
         let mut writer = self.0.lock().expect("server writer lock");
         writer.write_all(buf)?;
         writer.flush()?;
