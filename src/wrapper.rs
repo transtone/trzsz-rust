@@ -104,8 +104,23 @@ pub fn parse_trigger(output: &[u8]) -> Option<Trigger> {
         return None;
     }
     let version = TrzszVersion::parse(fields.next()?).ok()?;
-    let unique_id = fields.next().unwrap_or_default().to_string();
-    let port = fields.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let unique_id = fields
+        .next()
+        .map(|id| id.trim().to_string())
+        .unwrap_or_default();
+    // A multiplexer pads the line to the pane width (zellij does) and may follow
+    // it with escapes, so take the leading digits instead of parsing the field.
+    let port = fields
+        .next()
+        .and_then(|field| {
+            field
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0);
     let win_server = unique_id == "1" || (unique_id.len() == 13 && unique_id.ends_with("10"));
     let (tmux_prefix, tmux_pane_id) = tmux_control_prefix(output).unzip();
 
@@ -461,5 +476,29 @@ fn spawn_resize_poller(
 pub(crate) fn debug_step(step: &str) {
     if std::env::var("TRZSZ_DEBUG").is_ok() {
         eprintln!("[trzsz] client: {step}");
+    }
+}
+
+#[cfg(test)]
+mod trigger_tests {
+    use super::parse_trigger;
+
+    /// A multiplexer pads the line to the pane width and follows it with
+    /// escapes — that is what zellij does, and it used to cost us the port.
+    #[test]
+    fn reads_the_tunnel_port_through_pane_padding() {
+        let raw =
+            b"\x1b[2;61H\x1b[m::TRZSZ:TRANSFER:R:1.2.8:9612962106400:44261                \x1b[?2";
+        let trigger = parse_trigger(raw).expect("trigger");
+        assert_eq!(trigger.mode, 'R');
+        assert_eq!(trigger.unique_id, "9612962106400");
+        assert_eq!(trigger.port, 44261, "the port must survive the padding");
+    }
+
+    #[test]
+    fn a_plain_trigger_still_parses() {
+        let trigger = parse_trigger(b"::TRZSZ:TRANSFER:S:1.2.8:1234567890123:0\r\n").expect("t");
+        assert_eq!(trigger.mode, 'S');
+        assert_eq!(trigger.port, 0);
     }
 }
