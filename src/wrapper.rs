@@ -192,6 +192,10 @@ pub fn run_client(
     trigger: &Trigger,
     config: &TrzszConfig,
 ) -> Result<String, TrzszError> {
+    // Whatever happens, hand the client terminal back at the end: the progress
+    // bar hid the cursor and owned the row, and Go's teardown (`resetProgressBar`
+    // plus the terminal restore) is what a multiplexer expects to see.
+    let _terminal = ClientTerminalGuard;
     // Uploads need the file list before the handshake, because a cancelled
     // dialog is advertised as `confirm=false` (Go `uploadFiles`).
     let upload = if trigger.mode == 'S' {
@@ -248,6 +252,18 @@ pub fn run_client(
     let message = format_saved_files(&names, "");
     transfer.client_exit(&message)?;
     Ok(message)
+}
+
+/// Puts the client terminal back when the transfer ends, by any path.
+struct ClientTerminalGuard;
+
+impl Drop for ClientTerminalGuard {
+    fn drop(&mut self) {
+        use std::io::Write;
+        let mut out = std::io::stdout();
+        let _ = out.write_all(crate::proto::transfer::CLIENT_TERM_RESTORE);
+        let _ = out.flush();
+    }
 }
 
 /// Port of Go `TrzszMain` for the wrapper (`trzsz.go` + `filter.go`).

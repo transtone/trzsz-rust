@@ -1495,6 +1495,11 @@ impl Transfer {
     }
 }
 
+/// What the client writes to its own terminal once a transfer ends: attributes
+/// off, autowrap on, cursor visible, and the backarrow key back to `0x7f`
+/// (DECBKM) so a multiplexer does not read a later Backspace as its `Ctrl-h`.
+pub const CLIENT_TERM_RESTORE: &[u8] = b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[?67l";
+
 /// Port of Go `resetTerm`'s first-call output: leave the alternate screen (or
 /// Windows console), print the message, end the line and show the cursor again
 /// (the progress bar hid it).
