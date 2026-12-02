@@ -217,10 +217,13 @@ impl TerminalGuard {
 /// Windows also gets `?1049l`: `console::setup_console_output` enters the
 /// alternate screen there. On Unix it must not be sent — inside tmux/zellij the
 /// pane's parser would treat it as *its* alternate screen.
+///
+/// `?67l` resets DECBKM so the backarrow key sends `0x7f` (DEL) and not `0x08`
+/// (BS, a multiplexer's `Ctrl-h` binding).
 #[cfg(windows)]
-pub const TERM_HANDBACK: &[u8] = b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[u\x1b[?1049l";
+pub const TERM_HANDBACK: &[u8] = b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[u\x1b[?1049l\x1b[?67l";
 #[cfg(not(windows))]
-pub const TERM_HANDBACK: &[u8] = b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[u";
+pub const TERM_HANDBACK: &[u8] = b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[u\x1b[?67l";
 
 /// What is still owed to the terminal, empty when `resetTerm` ran.
 fn handback_payload(already_restored: bool) -> &'static [u8] {
@@ -514,8 +517,9 @@ mod terminal_handback_tests {
     #[test]
     fn the_alternate_screen_is_left_only_on_windows() {
         let payload = handback_payload(false);
+        let leaves_alt_screen = payload.windows(8).any(|w| w == b"\x1b[?1049l");
         assert_eq!(
-            payload.ends_with(b"\x1b[?1049l"),
+            leaves_alt_screen,
             cfg!(windows),
             "payload was {:?}",
             String::from_utf8_lossy(payload)
