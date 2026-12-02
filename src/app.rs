@@ -213,6 +213,13 @@ impl TerminalGuard {
 /// The bytes the guard emits when `resetTerm` never got the chance: attributes
 /// off, autowrap back on, cursor visible, saved cursor restored. Nothing here
 /// moves text, so emitting it twice would still be harmless.
+///
+/// Windows also gets `?1049l`: `console::setup_console_output` enters the
+/// alternate screen there. On Unix it must not be sent — inside tmux/zellij the
+/// pane's parser would treat it as *its* alternate screen.
+#[cfg(windows)]
+pub const TERM_HANDBACK: &[u8] = b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[u\x1b[?1049l";
+#[cfg(not(windows))]
 pub const TERM_HANDBACK: &[u8] = b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[u";
 
 /// What is still owed to the terminal, empty when `resetTerm` ran.
@@ -251,6 +258,10 @@ pub fn trz_main(mut args: TrzArgs) -> i32 {
     let _guard = ExitGuard;
     args.base.normalize();
     install_console();
+    // Created before anything can fail: `install_console` already enters the
+    // Windows alternate screen, so an early `return` without this guard would
+    // leave the console on a screen the user cannot leave.
+    let _guard = TerminalGuard::new();
 
     if args.base.fork {
         match crate::fork::fork_to_background() {
@@ -295,7 +306,6 @@ pub fn trz_main(mut args: TrzArgs) -> i32 {
     // trigger immediately, and a console with echo still on would echo that
     // answer back into our protocol stream. Go's `MakeRaw` runs one line later
     // and gets away with it only through the junk tolerance of `recvCheck`.
-    let _guard = TerminalGuard::new();
     print_trigger(
         mode,
         id,
@@ -380,6 +390,8 @@ pub fn tsz_main(mut args: TszArgs) -> i32 {
     let _guard = ExitGuard;
     args.base.normalize();
     install_console();
+    // See `trz_main`: the terminal guard must exist before any early return.
+    let _guard = TerminalGuard::new();
 
     if args.base.fork {
         match crate::fork::fork_to_background() {
@@ -414,7 +426,6 @@ pub fn tsz_main(mut args: TszArgs) -> i32 {
     let id = unique_id(cfg!(windows));
     let tunnel = tunnel_listener();
     // See `trz_main`: raw mode before the trigger, so no echo leaks back in.
-    let _guard = TerminalGuard::new();
     print_trigger("S", id, tunnel.as_ref().map(|(_, port)| *port).unwrap_or(0));
 
     let mut transfer = Transfer::new(Box::new(std::io::stdout()));
@@ -496,5 +507,18 @@ mod terminal_handback_tests {
     #[test]
     fn nothing_is_sent_twice() {
         assert!(handback_payload(true).is_empty());
+    }
+
+    /// Windows enters the alternate screen in `setup_console_output`; a pane on
+    /// Unix must never be told to leave it.
+    #[test]
+    fn the_alternate_screen_is_left_only_on_windows() {
+        let payload = handback_payload(false);
+        assert_eq!(
+            payload.ends_with(b"\x1b[?1049l"),
+            cfg!(windows),
+            "payload was {:?}",
+            String::from_utf8_lossy(payload)
+        );
     }
 }
