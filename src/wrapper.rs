@@ -379,6 +379,9 @@ pub fn trzsz_main(args: TrzszArgs) -> i32 {
         } else {
             cols
         },
+        // Same 20 second deadline as `trz --timeout` default: the wrapper has
+        // no flag of its own, and waiting forever is never the right answer.
+        timeout: std::time::Duration::from_secs(20),
     };
     let mut filter = TrzszFilter::new(
         Box::new(std::io::stdin()),

@@ -992,6 +992,13 @@ impl Transfer {
         }
     }
 
+    /// Go `TrzszTransfer.Timeout` as set by the caller (`trz --timeout`, tssh's
+    /// filter): the deadline used *before* the server's `CFG` arrives, where the
+    /// ported code previously had none and waited forever.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.config.timeout = timeout.as_secs() as i64;
+    }
+
     /// Port of Go `recvData` (protocol < 3 path).
     pub fn recv_data(&mut self) -> Result<Vec<u8>, TrzszError> {
         let timeout = self.get_new_timeout();

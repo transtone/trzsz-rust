@@ -31,6 +31,10 @@ pub struct FilterOptions {
     /// Go `EnableOSC52` (`-o`).
     pub enable_osc52: bool,
     pub terminal_columns: u16,
+    /// Go `TrzszOptions.Timeout` / `trz --timeout`: how long a single step may
+    /// wait for the peer before giving up. Zero keeps the old behaviour of
+    /// waiting forever, which is what a lost tunnel would otherwise do.
+    pub timeout: std::time::Duration,
 }
 
 /// Debug tracing, enabled with `TRZSZ_DEBUG=1` (stderr only).
@@ -38,6 +42,11 @@ pub(crate) fn debug_log(message: &str) {
     if std::env::var_os("TRZSZ_DEBUG").is_some() {
         eprintln!("[trzsz] {message}");
     }
+}
+
+/// Go `warning`: always shown, because it explains why a transfer stopped.
+pub(crate) fn warning(message: &str) {
+    eprintln!("trzsz: {message}");
 }
 
 /// Port of Go `isVT100End`.
@@ -485,17 +494,40 @@ impl TrzszFilter {
                 }
                 let control = transfer.control();
                 control.set_prompt_output(Box::new(std::io::stdout()));
+                // Go `TrzszOptions.Timeout`: the client's own deadline, so a
+                // peer that stops talking (a tunnel that dies mid-transfer)
+                // fails instead of blocking forever. The server's `CFG` still
+                // overrides it once it arrives.
+                if !self.options.timeout.is_zero() {
+                    transfer.set_timeout(self.options.timeout);
+                }
                 // Go `handleTrzsz`: connect the tunnel before any protocol line
                 // is written, so `ACT` already travels over it.
+                let mut tunnel_expected = false;
                 if trigger.port > 0
                     && !trigger.unique_id.is_empty()
                     && let Some(connector) = self.tunnel_connector.clone()
                 {
+                    tunnel_expected = true;
                     transfer.connect_to_tunnel(
                         move |port| connector(port),
                         &trigger.unique_id,
                         trigger.port,
                     );
+                }
+                // The server is waiting for that tunnel, and only it can carry
+                // the protocol when the terminal is not byte-transparent (tmux,
+                // zellij). Continuing without it leaves both sides waiting: the
+                // server for a connection, us for `CFG` that never comes. So
+                // decline the transfer instead, which makes the remote print
+                // `Cancelled` and return to the shell.
+                if tunnel_expected && !transfer.tunnel_connected() {
+                    warning(&format!(
+                        "the tunnel port {} cannot be opened, cancelling the transfer",
+                        trigger.port
+                    ));
+                    let _ = transfer.send_action(false, Some(&trigger.version), trigger.win_server);
+                    continue;
                 }
                 *self.active_control.lock().expect("control lock") = Some(control);
                 let one_time = Arc::clone(&self.one_time_result);
