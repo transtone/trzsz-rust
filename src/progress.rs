@@ -448,6 +448,13 @@ impl Drop for TextProgressBar {
 }
 
 impl Progress for TextProgressBar {
+    fn erase_line(&mut self) {
+        // The bar owns the current row; clearing it here means a finished
+        // transfer never leaves a 100% bar behind, whatever the server's final
+        // message does (or fails to do) on its way back.
+        self.write_progress("\r\x1b[K");
+        self.first_write = true;
+    }
     fn on_num(&mut self, num: i64) {
         self.file_count = num;
         self.hide_cursor();

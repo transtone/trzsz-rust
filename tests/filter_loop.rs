@@ -55,30 +55,83 @@ fn close_stops_the_loop() {
 }
 
 /// A trigger that advertises a tunnel port, with a connector that cannot open
-/// it: the transfer must be declined instead of waiting for a `CFG` that the
-/// server will never send over the terminal (tssh inside tmux/zellij used to
-/// hang here, with the keyboard dead).
+/// it: nothing is written back to the terminal. That line used to be the decline
+/// (`confirm=false`), but the terminal is not byte-transparent when a tunnel is
+/// advertised — a multiplexer replays it, and in scroll mode its characters land
+/// as keystrokes.
 #[test]
-fn an_unreachable_tunnel_declines_the_transfer() {
+fn an_unreachable_tunnel_writes_nothing_back() {
     use trzsz::relay::TunnelConnector;
 
-    // #ACT is answered with a CFG by a real server; this one sends nothing,
-    // which is exactly the deadlock: without the decline the client would wait.
     // The trigger a `tsz` writes: `::TRZSZ:TRANSFER:S:<version>:<id>:<port>`.
     let trigger = "\u{3a}\u{3a}TRZSZ:TRANSFER:S:1.2.13:1680000000000:43210\r\n";
-    let (mut filter, _client, server) = filter(trigger.as_bytes());
+    let (mut filter, client, server) = filter(trigger.as_bytes());
     let connector: TunnelConnector = Arc::new(|_port: u16| None);
     filter.set_tunnel_connector(connector);
     filter.run().expect("filter run");
 
     let written = String::from_utf8_lossy(&server.0.lock().unwrap()).into_owned();
-    // The action is compressed and base64 encoded, so decode before looking for
-    // `confirm`.
-    let payload = written.split("#ACT:").nth(1).expect("an ACT line").trim();
-    let decoded = trzsz::proto::decode_string(payload).expect("decode ACT");
-    let action = String::from_utf8_lossy(&decoded);
     assert!(
-        action.contains("\"confirm\":false"),
-        "the client should decline, decoded {action:?}"
+        written.is_empty(),
+        "no protocol line may reach the terminal, got {written:?}"
+    );
+    let shown = String::from_utf8_lossy(&client.0.lock().unwrap()).into_owned();
+    assert!(!shown.contains("TRZSZ:TRANSFER"), "shown {shown:?}");
+}
+
+/// A re-rendering multiplexer (zellij) replays its pane, so the trigger line
+/// comes back on every repaint. Handling it again would dial the tunnel again
+/// and write another `ACT` into the pane, which makes the multiplexer repaint
+/// again: the flood that only stopped on the transfer timeout.
+#[test]
+fn a_replayed_trigger_is_handled_once() {
+    use trzsz::relay::TunnelConnector;
+
+    /// Hands out one repaint per read, like a multiplexer replaying the pane.
+    struct Repaints {
+        line: Vec<u8>,
+        left: usize,
+    }
+
+    impl std::io::Read for Repaints {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.left == 0 {
+                return Ok(0);
+            }
+            self.left -= 1;
+            let n = self.line.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.line[..n]);
+            Ok(n)
+        }
+    }
+
+    let trigger = "::TRZSZ:TRANSFER:S:1.2.13:1680000000000:43210\r\n";
+    let client = Sink::default();
+    let server = Sink::default();
+    let mut filter = TrzszFilter::new(
+        Box::new(Cursor::new(Vec::<u8>::new())),
+        Box::new(client.clone()),
+        Box::new(server.clone()),
+        Box::new(Repaints {
+            line: trigger.as_bytes().to_vec(),
+            left: 5,
+        }),
+        FilterOptions::default(),
+    );
+    // The tunnel cannot be dialled: the decline path is what wrote `ACT` back
+    // into the pane, one line per repaint.
+    let connector: TunnelConnector = Arc::new(|_port: u16| None);
+    filter.set_tunnel_connector(connector);
+    filter.run().expect("filter run");
+
+    let written = String::from_utf8_lossy(&server.0.lock().unwrap()).into_owned();
+    assert!(
+        written.is_empty(),
+        "a replayed trigger must write nothing back, got {written:?}"
+    );
+    let shown = String::from_utf8_lossy(&client.0.lock().unwrap()).into_owned();
+    assert!(
+        !shown.contains("TRZSZ:TRANSFER"),
+        "the trigger must not reach the screen: {shown:?}"
     );
 }

@@ -390,7 +390,12 @@ impl Transfer {
             }
         });
 
-        if let Ok(Some(stream)) = rx.recv_timeout(Duration::from_secs(1)) {
+        // The budget is not Go's one second: the connector opens an ssh
+        // `direct-tcpip` channel here, which costs a round trip of its own, and
+        // a slow link then fails the tunnel even though it was available. The
+        // terminal is not byte-transparent inside a multiplexer, so a spurious
+        // failure there means no transfer at all.
+        if let Ok(Some(stream)) = rx.recv_timeout(Duration::from_secs(3)) {
             self.tunnel_connected = true;
             if self.attach_tunnel(stream).is_err() {
                 self.tunnel_connected = false;
@@ -467,6 +472,15 @@ impl Transfer {
 
     pub fn clear_progress(&mut self) {
         self.progress = None;
+    }
+
+    /// Clear the progress bar's row. The server's final message normally does
+    /// it, and that message can be swallowed while the client is winding down,
+    /// which left a 100% bar on screen for an otherwise finished transfer.
+    pub fn erase_progress(&mut self) {
+        if let Some(progress) = self.progress.as_mut() {
+            progress.erase_line();
+        }
     }
 
     pub fn progress_mut(&mut self) -> Option<&mut Box<dyn Progress>> {
@@ -1505,7 +1519,15 @@ impl Transfer {
 /// What the client writes to its own terminal once a transfer ends: attributes
 /// off, autowrap on, cursor visible, and the backarrow key back to `0x7f`
 /// (DECBKM) so a multiplexer does not read a later Backspace as its `Ctrl-h`.
-pub const CLIENT_TERM_RESTORE: &[u8] = b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[?67l";
+///
+/// The keyboard protocol flags are cleared as well (`CSI < 1 u` pops, `CSI = 0 ;
+/// 1 u` sets none): the remote fish/zellij enables the kitty protocol with `CSI >
+/// 1 u`, which travels straight through to the local terminal, and without this
+/// the terminal keeps encoding every `Ctrl`/`Alt` key as `CSI 117;5u` after the
+/// transfer — literal text to the local shell once tssh is gone. Terminals
+/// without the protocol ignore both.
+pub const CLIENT_TERM_RESTORE: &[u8] =
+    b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[?67l\x1b[<1u\x1b[=0;1u";
 
 /// Port of Go `resetTerm`'s first-call output: leave the alternate screen (or
 /// Windows console), print the message, end the line and show the cursor again
@@ -1633,6 +1655,8 @@ pub trait Progress: Send {
     fn set_pre_size(&mut self, _size: i64) {}
     fn set_pause(&mut self, _pausing: bool) {}
     fn set_terminal_columns(&mut self, _columns: i32) {}
+    /// Clear the row the bar occupies, so a finished transfer leaves no bar.
+    fn erase_line(&mut self) {}
     fn attach_columns_handle(&mut self, _handle: crate::progress::ColumnsHandle) {}
 }
 

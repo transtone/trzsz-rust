@@ -237,6 +237,9 @@ pub fn run_client(
         let names = transfer.recv_files(&path)?;
         let message = format_saved_files(&names, &path.to_string_lossy());
         transfer.client_exit(&message)?;
+        // Never rely on the server's message to clear the bar: it may be
+        // swallowed while this thread is still winding down.
+        transfer.erase_progress();
         return Ok(message);
     }
 
@@ -251,6 +254,7 @@ pub fn run_client(
     debug_step("files sent");
     let message = format_saved_files(&names, "");
     transfer.client_exit(&message)?;
+    transfer.erase_progress();
     Ok(message)
 }
 

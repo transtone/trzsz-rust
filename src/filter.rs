@@ -112,6 +112,9 @@ pub struct TrzszFilter {
     columns: crate::progress::ColumnsHandle,
     /// Cursor hidden by us, so `reset_terminal` can restore it.
     cursor_hidden: bool,
+    /// The run (`mode:unique_id:port`) already handled, so a re-rendering
+    /// multiplexer replaying the trigger cannot start it twice.
+    consumed_trigger: Arc<Mutex<Option<String>>>,
     closing: Arc<Mutex<bool>>,
 }
 
@@ -146,6 +149,7 @@ impl TrzszFilter {
             redraw_screen: None,
             columns,
             cursor_hidden: false,
+            consumed_trigger: Arc::new(Mutex::new(None)),
             closing: Arc::new(Mutex::new(false)),
         }
     }
@@ -469,6 +473,31 @@ impl TrzszFilter {
             // look for it in the VT100-stripped copy as well.
             let trigger = parse_trigger(&search).or_else(|| parse_trigger(&trim_vt100(&search)));
             if let Some(trigger) = trigger {
+                // zellij (and tmux without passthrough) replays the pane on every
+                // repaint, so the same trigger line comes back again and again.
+                // Handling it again dials the tunnel again and writes another
+                // `ACT` line into the pane, which makes the multiplexer repaint
+                // again — a feedback loop that floods the screen until the
+                // transfer times out. One run is handled once; a genuine second
+                // `trz` has a new timestamp in its `unique_id`.
+                let run = format!(
+                    "{}:{}:{}",
+                    trigger.mode, trigger.unique_id, trigger.port
+                );
+                let seen_before = self
+                    .consumed_trigger
+                    .lock()
+                    .map(|slot| slot.as_deref() == Some(run.as_str()))
+                    .unwrap_or(false);
+                if seen_before {
+                    // A repaint of a trigger that was already handled: swallow the
+                    // whole chunk. Echoing it would redraw the leftover line on
+                    // every repaint — that is the visible flood — and the pane
+                    // settles on its own once nothing writes back to it.
+                    debug_log("a replayed trigger was ignored");
+                    tail.clear();
+                    continue;
+                }
                 match find_last(&search, TRIGGER) {
                     Some(at) => write_client(&client_out, &search[..at]),
                     None => {
@@ -479,8 +508,11 @@ impl TrzszFilter {
                         write_client(&client_out, &cleaned[..at]);
                     }
                 }
-                debug_log("trigger detected");
                 tail.clear();
+                if let Ok(mut slot) = self.consumed_trigger.lock() {
+                    *slot = Some(run);
+                }
+                debug_log("trigger detected");
 
                 let config = self.config_for_trigger();
                 let mut transfer =
@@ -526,13 +558,28 @@ impl TrzszFilter {
                         "the tunnel port {} cannot be opened, cancelling the transfer",
                         trigger.port
                     ));
-                    let _ = transfer.send_action(false, Some(&trigger.version), trigger.win_server);
+                    // No decline line on the terminal. The trigger advertised a
+                    // tunnel, which means the stream is not byte-transparent
+                    // (zellij, tmux without passthrough): the line is replayed
+                    // by the pane re-render, and a pane in scroll mode turns it
+                    // into keystrokes (`e` opens the scrollback editor, one vim
+                    // per `e`). The remote `trz` gives up on its own timeout, and
+                    // the message above says why.
                     continue;
                 }
                 *self.active_control.lock().expect("control lock") = Some(control);
                 let one_time = Arc::clone(&self.one_time_result);
+                let active_control = Arc::clone(&self.active_control);
                 worker = Some(std::thread::spawn(move || {
                     let result = run_client(&mut transfer, &trigger, &config);
+                    // Nothing reads this transfer's buffer any more. Until the
+                    // filter loop notices (it only checks when the next chunk
+                    // arrives), server output — the final `Saved …` message that
+                    // clears the progress bar — is fed into a buffer nobody
+                    // drains, and is lost.
+                    if let Ok(mut slot) = active_control.lock() {
+                        *slot = None;
+                    }
                     // Go `setOneTimeUploadResult`: the queued upload reports here,
                     // so the 10 s "did not start" timer must not also fire.
                     if let Ok(mut slot) = one_time.lock()

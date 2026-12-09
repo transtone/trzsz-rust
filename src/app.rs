@@ -219,11 +219,15 @@ impl TerminalGuard {
 /// pane's parser would treat it as *its* alternate screen.
 ///
 /// `?67l` resets DECBKM so the backarrow key sends `0x7f` (DEL) and not `0x08`
-/// (BS, a multiplexer's `Ctrl-h` binding).
+/// (BS, a multiplexer's `Ctrl-h` binding). The keyboard protocol flags are
+/// cleared too: a shell that enabled the kitty protocol (`CSI > 1 u`) left the
+/// terminal encoding every `Ctrl`/`Alt` key as `CSI 117;5u`, which the local
+/// shell then reads as literal text.
 #[cfg(windows)]
-pub const TERM_HANDBACK: &[u8] = b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[u\x1b[?1049l\x1b[?67l";
+pub const TERM_HANDBACK: &[u8] =
+    b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[u\x1b[?1049l\x1b[?67l\x1b[<1u\x1b[=0;1u";
 #[cfg(not(windows))]
-pub const TERM_HANDBACK: &[u8] = b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[u\x1b[?67l";
+pub const TERM_HANDBACK: &[u8] = b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[u\x1b[?67l\x1b[<1u\x1b[=0;1u";
 
 /// What is still owed to the terminal, empty when `resetTerm` ran.
 fn handback_payload(already_restored: bool) -> &'static [u8] {
@@ -496,6 +500,9 @@ mod terminal_handback_tests {
             b"\x1b[?7h",           // autowrap on
             b"\x1b[?25h",          // cursor visible
             b"\x1b[u",             // saved cursor (from the trigger's \x1b[s)
+            b"\x1b[?67l",          // DECBKM: Backspace sends 0x7f
+            b"\x1b[<1u",           // pop the kitty keyboard protocol flags
+            b"\x1b[=0;1u",         // and clear them, so Ctrl/Alt stay legacy
         ] {
             assert!(
                 payload.windows(needed.len()).any(|w| w == needed),
