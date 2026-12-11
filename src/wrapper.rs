@@ -196,6 +196,11 @@ pub fn run_client(
     // bar hid the cursor and owned the row, and Go's teardown (`resetProgressBar`
     // plus the terminal restore) is what a multiplexer expects to see.
     let _terminal = ClientTerminalGuard;
+    // The download directory is resolved before the handshake, like Go's
+    // `downloadFiles` (chooseDownloadPath → sendAction → recvConfig): asking the
+    // user for a folder while the server already waits for `#NUM` makes the
+    // transfer look hung, and a slow dialog lets the peer time out.
+    let download_path = (trigger.mode == 'S').then(|| download_dir(config));
     // Uploads need the file list before the handshake, because a cancelled
     // dialog is advertised as `confirm=false` (Go `uploadFiles`).
     let upload = if trigger.mode == 'S' {
@@ -233,7 +238,7 @@ pub fn run_client(
     }
 
     if trigger.mode == 'S' {
-        let path = download_dir(config);
+        let path = download_path.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let names = transfer.recv_files(&path)?;
         let message = format_saved_files(&names, &path.to_string_lossy());
         transfer.client_exit(&message)?;
@@ -497,9 +502,7 @@ fn spawn_resize_poller(
 
 /// Trace a step of `run_client` when `TRZSZ_DEBUG` is set.
 pub(crate) fn debug_step(step: &str) {
-    if std::env::var("TRZSZ_DEBUG").is_ok() {
-        eprintln!("[trzsz] client: {step}");
-    }
+    crate::filter::debug_log(&format!("client: {step}"));
 }
 
 #[cfg(test)]

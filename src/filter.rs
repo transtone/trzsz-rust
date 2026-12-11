@@ -38,15 +38,39 @@ pub struct FilterOptions {
 }
 
 /// Debug tracing, enabled with `TRZSZ_DEBUG=1` (stderr only).
+/// Debug tracing goes to a file, never to the terminal: this process's stdout
+/// *is* the remote terminal, and inside zellij or tmux a line written there
+/// lands in the middle of another program's render. `TRZSZ_DEBUG=1` turns it
+/// on; the log is `%TEMP%\trzsz-debug.log` (`/tmp` elsewhere).
 pub(crate) fn debug_log(message: &str) {
-    if std::env::var_os("TRZSZ_DEBUG").is_some() {
-        eprintln!("[trzsz] {message}");
+    if std::env::var_os("TRZSZ_DEBUG").is_none() {
+        return;
+    }
+    use std::io::Write;
+    let path = std::env::temp_dir().join("trzsz-debug.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{message}");
     }
 }
 
-/// Go `warning`: always shown, because it explains why a transfer stopped.
-pub(crate) fn warning(message: &str) {
-    eprintln!("trzsz: {message}");
+/// The part of `chunk` that may be echoed when it carries a trigger: whatever
+/// precedes the trigger marker.
+///
+/// Deliberately excludes the lookback `tail` — those bytes were already handed to
+/// the client, and re-sending them duplicated up to 256 bytes of history on every
+/// transfer. `None` means the chunk itself holds no trigger marker, which happens
+/// when the marker began in the lookback (already on screen) or when the escapes
+/// of the re-rendering pane swallowed it.
+fn echo_before_trigger(chunk: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+    if let Some(at) = find_last(chunk, TRIGGER) {
+        return Some(std::borrow::Cow::Borrowed(&chunk[..at]));
+    }
+    let cleaned = trim_vt100(chunk);
+    find_last(&cleaned, TRIGGER).map(|at| std::borrow::Cow::Owned(cleaned[..at].to_vec()))
 }
 
 /// Port of Go `isVT100End`.
@@ -498,15 +522,14 @@ impl TrzszFilter {
                     tail.clear();
                     continue;
                 }
-                match find_last(&search, TRIGGER) {
-                    Some(at) => write_client(&client_out, &search[..at]),
-                    None => {
-                        // Escapes sit inside the trigger line itself: echo the
-                        // cleaned text instead of cutting the raw stream.
-                        let cleaned = trim_vt100(&search);
-                        let at = find_last(&cleaned, TRIGGER).unwrap_or(cleaned.len());
-                        write_client(&client_out, &cleaned[..at]);
-                    }
+                // Only the chunk may be echoed. `tail` holds bytes that went to
+                // the client on an earlier iteration, and Go has no lookback at
+                // all: `detectTrzsz` cuts the read buffer in place. Echoing
+                // `tail + chunk` re-sent up to 256 bytes of history on every
+                // transfer, which a multiplexer re-rendering the pane turns into
+                // duplicated, mid-line-shifted output.
+                if let Some(out) = echo_before_trigger(chunk) {
+                    write_client(&client_out, &out);
                 }
                 tail.clear();
                 if let Ok(mut slot) = self.consumed_trigger.lock() {
@@ -534,38 +557,21 @@ impl TrzszFilter {
                     transfer.set_timeout(self.options.timeout);
                 }
                 // Go `handleTrzsz`: connect the tunnel before any protocol line
-                // is written, so `ACT` already travels over it.
-                let mut tunnel_expected = false;
+                // is written, so `ACT` already travels over it. Go dials it and
+                // carries on either way: when the tunnel is unavailable the
+                // protocol runs over the terminal stream, exactly as it does
+                // without a tunnel-capable peer. Cancelling here instead made
+                // every transfer fail on hosts where the peer's listener is not
+                // reachable, with three lines of warnings written into the pane.
                 if trigger.port > 0
                     && !trigger.unique_id.is_empty()
                     && let Some(connector) = self.tunnel_connector.clone()
                 {
-                    tunnel_expected = true;
                     transfer.connect_to_tunnel(
                         move |port| connector(port),
                         &trigger.unique_id,
                         trigger.port,
                     );
-                }
-                // The server is waiting for that tunnel, and only it can carry
-                // the protocol when the terminal is not byte-transparent (tmux,
-                // zellij). Continuing without it leaves both sides waiting: the
-                // server for a connection, us for `CFG` that never comes. So
-                // decline the transfer instead, which makes the remote print
-                // `Cancelled` and return to the shell.
-                if tunnel_expected && !transfer.tunnel_connected() {
-                    warning(&format!(
-                        "the tunnel port {} cannot be opened, cancelling the transfer",
-                        trigger.port
-                    ));
-                    // No decline line on the terminal. The trigger advertised a
-                    // tunnel, which means the stream is not byte-transparent
-                    // (zellij, tmux without passthrough): the line is replayed
-                    // by the pane re-render, and a pane in scroll mode turns it
-                    // into keystrokes (`e` opens the scrollback editor, one vim
-                    // per `e`). The remote `trz` gives up on its own timeout, and
-                    // the message above says why.
-                    continue;
                 }
                 *self.active_control.lock().expect("control lock") = Some(control);
                 let one_time = Arc::clone(&self.one_time_result);
@@ -1274,6 +1280,27 @@ mod tests {
     }
 
     struct RecordingWriter(Arc<StdMutex<Vec<u8>>>);
+
+    #[test]
+    fn a_trigger_never_re_echoes_history() {
+        // The lookback that detects a trigger split across two reads is not part
+        // of what may be echoed: those bytes are already on the client's screen.
+        let history = b"Welcome to the server !\r\n$ tsz file\r\n";
+        assert!(echo_before_trigger(history).is_none());
+
+        // The trigger chunk contributes only its own prefix (the server's own
+        // save-cursor escape), never the lookback.
+        let trigger = b"\x1b[s::TRZSZ:TRANSFER:S:1.2.0:1700000000000:4444\r\n";
+        assert_eq!(echo_before_trigger(trigger).as_deref(), Some(&b"\x1b[s"[..]));
+
+        // A chunk that holds text before the trigger echoes just that text.
+        let mut mixed = b"kept\r\n".to_vec();
+        mixed.extend_from_slice(trigger);
+        assert_eq!(
+            echo_before_trigger(&mixed).as_deref(),
+            Some(&b"kept\r\n\x1b[s"[..])
+        );
+    }
 
     impl Write for RecordingWriter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {

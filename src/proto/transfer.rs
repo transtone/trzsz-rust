@@ -577,7 +577,12 @@ impl Transfer {
         if let Some(restore) = self.term_restore.take() {
             restore();
         }
-        print!("{}", term_reset_output(&msg, affected_by_windows()));
+        // Go's branch here is `isRunningOnWindows()` — the *platform*, not the
+        // protocol's `affected_by_windows` flag. tssh forces that flag to false
+        // on Windows (Go tssh does the same), so asking it here took the Unix
+        // branch on a Windows console: no `\r\n` conversion for the message and
+        // no leave-alternate-screen.
+        print!("{}", term_reset_output(&msg, cfg!(windows)));
         let _ = std::io::stdout().flush();
         if self.config.tmux_output_junk {
             crate::tmux::tmux_refresh_client();
@@ -809,13 +814,11 @@ impl Transfer {
         timeout: Option<Duration>,
     ) -> Result<Vec<u8>, TrzszError> {
         self.check_stop()?;
-        if std::env::var("TRZSZ_DEBUG").is_ok() {
-            eprintln!(
-                "[trzsz] recv_line: waiting for #{expect_type} (affected={} win_proto={} junk={may_has_junk})",
-                affected_by_windows(),
-                self.windows_protocol
-            );
-        }
+        crate::filter::debug_log(&format!(
+            "recv_line: waiting for #{expect_type} (affected={} win_proto={} junk={may_has_junk})",
+            affected_by_windows(),
+            self.windows_protocol
+        ));
         if affected_by_windows() || self.windows_protocol {
             let mut line = match self.buffer.read_line_on_windows(timeout) {
                 Ok(line) => line,
@@ -846,13 +849,11 @@ impl Transfer {
                 return Err(err);
             }
         };
-        if std::env::var("TRZSZ_DEBUG").is_ok() {
-            eprintln!(
-                "[trzsz] recv_line #{expect_type}: {} bytes: {:?}",
-                line.len(),
-                String::from_utf8_lossy(&line)
-            );
-        }
+        crate::filter::debug_log(&format!(
+            "recv_line #{expect_type}: {} bytes: {:?}",
+            line.len(),
+            String::from_utf8_lossy(&line)
+        ));
 
         if may_has_junk {
             let needle = format!("#{expect_type}:");

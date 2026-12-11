@@ -244,7 +244,12 @@ src/
 14. **raw mode 在打印 trigger 之前开**（Go 是在下一行 `MakeRaw`）。否则控制台仍开 echo，会把客户端的 `#ACT:` 回显进协议流，握手卡死。已在本机 Windows 上复现并修复。
 15. **服务端不画进度条**（1.2.3）。Go 只在客户端（`filter.clientOut`）画画；我们曾经在 `trz`/`tsz` 的 stdout（即协议流）上画，`\x1b[?25l` 粘到 `#SUCC:` 前面，真机客户端直接报 `[TrzszError] [?25l#SUCC:`。回归用例：`tests/proto_stream.rs`。
 16. **tunnel 默认开启**（`TRZSZ_TUNNEL=0` 可关）。曾经的 hang 是两个 bug：① `recvAction` 又启动了一个隧道 reader，两个线程抢同一个 TCP 流，分片乱序；② Windows 方言下 `ACT` 尾部的 `!` 没被剥。现在只启动一个 reader（`accept_on_tunnel`）+ `recv_check` 剥尾随 `!`，回归用例 `tests/tunnel.rs`。客户端没有 tunnel connector（如我们的 `trzsz` CLI）时会忽略广播的端口，自动退回终端流。
-17. **zellij：靠隧道可用**（2026-12 真机确认，1.2.5）。zellij 的 pane 把所有输出送进自己的 VT 解析器再重绘（`zellij-server/src/panes/terminal_pane.rs` → `vt_parser::Parser::feed`），终端流不是字节透明的；但数据走隧道（TCP），只有 `ACT`/`CFG` 两条短行跨 pane，能活下来。**关掉隧道（`TRZSZ_TUNNEL=0`）或客户端无法 dial 时会卡到超时** —— 所以 `trz`/`tsz` 检测到 `ZELLIJ` 时打一行警告（1.2.4 起，1.2.6 起文案改为“依赖隧道”）。tmux 不需要隧道：trzsz 主动绕过它（写 tmux client tty / `-CC` 控制模式）。
+17. **zellij：靠隧道可用**（2026-12 真机确认，1.2.5）。zellij 的 pane 把所有输出送进自己的 VT 解析器再重绘（`zellij-server/src/panes/terminal_pane.rs` → `vt_parser::Parser::feed`），终端流不是字节透明的；但数据走隧道（TCP），只有 `ACT`/`CFG` 两条短行跨 pane，能活下来。**隧道不可用时不取消**：与 Go `handleTrzsz` 一致，拨号失败就继续走终端流（慢、会刷屏，但能传完；早期版本在这里取消并打三行警告，反而把 pane 写脏，见第 19 条）。`trz`/`tsz` 检测到 `ZELLIJ` 时打一行警告（1.2.4 起，1.2.6 起文案改为“依赖隧道”）。tmux 不需要隧道：trzsz 主动绕过它（写 tmux client tty / `-CC` 控制模式）。
+18. **trigger 检测没有回看缓冲**（Go `detectTrzsz` 就地截断读取缓冲区）。曾经用 256 字节 `tail` 跨块匹配、命中时把 `tail + chunk` 整段回显 —— 那 256 字节早就发给客户端了，于是每次传输重放一段历史；在 zellij 里这段重复落在一行中间，表现为行错位和“历史乱”。现在 `tail` 只参与检测，回显只取 chunk 内 trigger 之前的部分。回归用例：`filter::tests::a_trigger_never_re_echoes_history`。
+19. **隧道连不上不取消传输**（Go `handleTrzsz` 行为）。早期版本在 `tunnel_expected && !tunnel_connected()` 时 `continue` 取消，并往终端打三行超宽警告 —— 在 zellij/tmux 里那就是往别人正在渲染的 pane 里插字节。
+20. **`reset_term` 的平台判定用 `cfg!(windows)`**（Go `isRunningOnWindows()`）。曾经误用协议的 `affected_by_windows` 标志，而 tssh 在 Windows 上会把它置 `false`（Go tssh 同样如此，因为它是协议编码开关）→ 走 Unix 分支：消息不做 `\n`→`\r\n` 转换、也不退 alt-screen。
+21. **下载目录在 `ACT` 之前解析**（Go `downloadFiles`：`chooseDownloadPath` → `sendAction` → `recvConfig`）。曾经在 `CFG` 之后才弹目录对话框，而服务端此时已在等 `#NUM`，对话框一慢就表现为传输假死/超时。
+22. **诊断一律写文件**（`%TEMP%\trzsz-debug.log`，`TRZSZ_DEBUG=1` 打开）。`debug_log` / `debug_step` / `recv_line` 曾经 `eprintln!`，而进程的 stdout 就是远端终端：在 zellij/tmux 里等于打断宿主应用的渲染。tssh 侧同理，日志在 `%TEMP%\tssh-trzsz.log`。
 
 ### 仍缺（另行评估）
 
