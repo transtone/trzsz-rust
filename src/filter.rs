@@ -504,10 +504,7 @@ impl TrzszFilter {
                 // again — a feedback loop that floods the screen until the
                 // transfer times out. One run is handled once; a genuine second
                 // `trz` has a new timestamp in its `unique_id`.
-                let run = format!(
-                    "{}:{}:{}",
-                    trigger.mode, trigger.unique_id, trigger.port
-                );
+                let run = format!("{}:{}:{}", trigger.mode, trigger.unique_id, trigger.port);
                 let seen_before = self
                     .consumed_trigger
                     .lock()
@@ -1291,7 +1288,10 @@ mod tests {
         // The trigger chunk contributes only its own prefix (the server's own
         // save-cursor escape), never the lookback.
         let trigger = b"\x1b[s::TRZSZ:TRANSFER:S:1.2.0:1700000000000:4444\r\n";
-        assert_eq!(echo_before_trigger(trigger).as_deref(), Some(&b"\x1b[s"[..]));
+        assert_eq!(
+            echo_before_trigger(trigger).as_deref(),
+            Some(&b"\x1b[s"[..])
+        );
 
         // A chunk that holds text before the trigger echoes just that text.
         let mut mixed = b"kept\r\n".to_vec();

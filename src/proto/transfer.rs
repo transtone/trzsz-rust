@@ -1527,8 +1527,7 @@ impl Transfer {
 /// the terminal keeps encoding every `Ctrl`/`Alt` key as `CSI 117;5u` after the
 /// transfer — literal text to the local shell once tssh is gone. Terminals
 /// without the protocol ignore both.
-pub const CLIENT_TERM_RESTORE: &[u8] =
-    b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[?67l\x1b[<1u\x1b[=0;1u";
+pub const CLIENT_TERM_RESTORE: &[u8] = b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[?67l\x1b[<1u\x1b[=0;1u";
 
 /// Port of Go `resetTerm`'s first-call output: leave the alternate screen (or
 /// Windows console), print the message, end the line and show the cursor again
