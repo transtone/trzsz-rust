@@ -57,20 +57,24 @@ pub(crate) fn debug_log(message: &str) {
     }
 }
 
-/// The part of `chunk` that may be echoed when it carries a trigger: whatever
-/// precedes the trigger marker.
+/// How many trailing bytes of `buf` could still turn out to be the start of a
+/// trigger marker, and so must not be shown to the client yet.
 ///
-/// Deliberately excludes the lookback `tail` — those bytes were already handed to
-/// the client, and re-sending them duplicated up to 256 bytes of history on every
-/// transfer. `None` means the chunk itself holds no trigger marker, which happens
-/// when the marker began in the lookback (already on screen) or when the escapes
-/// of the re-rendering pane swallowed it.
-fn echo_before_trigger(chunk: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
-    if let Some(at) = find_last(chunk, TRIGGER) {
-        return Some(std::borrow::Cow::Borrowed(&chunk[..at]));
+/// Server output is forwarded in the same read it arrives (Go does the same), but
+/// a marker that straddles two reads would leak its prefix onto the screen: inside
+/// zellij that showed up as a stray `::TRZSZ:TRAN` line. Holding back at most
+/// `TRIGGER.len() - 1` bytes — and only when they really are a prefix of the
+/// marker — costs nothing on ordinary output.
+fn trigger_tail_len(buf: &[u8]) -> usize {
+    // Two bytes at least: a lone `:` is common in ordinary output (prompts end
+    // with it) and holding it back would hide it until the next write.
+    let max = TRIGGER.len().saturating_sub(1).min(buf.len());
+    for len in (2..=max).rev() {
+        if buf[buf.len() - len..] == TRIGGER[..len] {
+            return len;
+        }
     }
-    let cleaned = trim_vt100(chunk);
-    find_last(&cleaned, TRIGGER).map(|at| std::borrow::Cow::Owned(cleaned[..at].to_vec()))
+    0
 }
 
 /// Port of Go `isVT100End`.
@@ -408,7 +412,9 @@ impl TrzszFilter {
         self.spawn_input_pump();
 
         let mut buf = vec![0u8; 16 * 1024];
-        let mut tail: Vec<u8> = Vec::new();
+        // Bytes read but not yet forwarded: only a possible trigger prefix, so
+        // that a marker split across two reads never reaches the screen.
+        let mut pending: Vec<u8> = Vec::new();
         let mut osc52 = self
             .options
             .enable_osc52
@@ -490,7 +496,7 @@ impl TrzszFilter {
                 }
             }
 
-            let mut search = tail.clone();
+            let mut search = std::mem::take(&mut pending);
             search.extend_from_slice(chunk);
             // A multiplexer (zellij, tmux with `allow-passthrough` off) re-renders
             // the pane and can slip escape sequences into the trigger line, so
@@ -516,19 +522,20 @@ impl TrzszFilter {
                     // every repaint — that is the visible flood — and the pane
                     // settles on its own once nothing writes back to it.
                     debug_log("a replayed trigger was ignored");
-                    tail.clear();
                     continue;
                 }
-                // Only the chunk may be echoed. `tail` holds bytes that went to
-                // the client on an earlier iteration, and Go has no lookback at
-                // all: `detectTrzsz` cuts the read buffer in place. Echoing
-                // `tail + chunk` re-sent up to 256 bytes of history on every
-                // transfer, which a multiplexer re-rendering the pane turns into
-                // duplicated, mid-line-shifted output.
-                if let Some(out) = echo_before_trigger(chunk) {
-                    write_client(&client_out, &out);
+                // Go `detectTrzsz`: cut the read buffer in place at the marker and
+                // send what precedes it. Nothing of the buffer was sent earlier —
+                // only a held-back trigger prefix can be in `search` — so this
+                // forwards every byte exactly once, with no history replayed.
+                if let Some(at) = find_last(&search, TRIGGER) {
+                    write_client(&client_out, &search[..at]);
+                } else {
+                    let cleaned = trim_vt100(&search);
+                    if let Some(at) = find_last(&cleaned, TRIGGER) {
+                        write_client(&client_out, &cleaned[..at]);
+                    }
                 }
-                tail.clear();
                 if let Ok(mut slot) = self.consumed_trigger.lock() {
                     *slot = Some(run);
                 }
@@ -606,20 +613,23 @@ impl TrzszFilter {
                     self.config.zmodem_auto_rename.unwrap_or(false),
                 )
             {
-                write_client(&client_out, chunk);
+                write_client(&client_out, &search);
                 self.start_zmodem(detected, &client_out);
-                tail.clear();
                 continue;
             }
 
-            let out = crate::tracelog::write_log(chunk, "svrout");
-            write_client(&client_out, &out);
-
-            tail.extend_from_slice(chunk);
-            if tail.len() > 256 {
-                let drain = tail.len() - 256;
-                tail.drain(..drain);
+            let hold = trigger_tail_len(&search);
+            let keep = search.len() - hold;
+            if keep > 0 {
+                let out = crate::tracelog::write_log(&search[..keep], "svrout");
+                write_client(&client_out, &out);
             }
+            pending.extend_from_slice(&search[keep..]);
+        }
+
+        // End of the server stream: whatever was held back is ordinary output.
+        if !pending.is_empty() {
+            write_client(&client_out, &pending);
         }
 
         if let Some(handle) = worker.take() {
@@ -1279,27 +1289,17 @@ mod tests {
     struct RecordingWriter(Arc<StdMutex<Vec<u8>>>);
 
     #[test]
-    fn a_trigger_never_re_echoes_history() {
-        // The lookback that detects a trigger split across two reads is not part
-        // of what may be echoed: those bytes are already on the client's screen.
-        let history = b"Welcome to the server !\r\n$ tsz file\r\n";
-        assert!(echo_before_trigger(history).is_none());
-
-        // The trigger chunk contributes only its own prefix (the server's own
-        // save-cursor escape), never the lookback.
-        let trigger = b"\x1b[s::TRZSZ:TRANSFER:S:1.2.0:1700000000000:4444\r\n";
-        assert_eq!(
-            echo_before_trigger(trigger).as_deref(),
-            Some(&b"\x1b[s"[..])
-        );
-
-        // A chunk that holds text before the trigger echoes just that text.
-        let mut mixed = b"kept\r\n".to_vec();
-        mixed.extend_from_slice(trigger);
-        assert_eq!(
-            echo_before_trigger(&mixed).as_deref(),
-            Some(&b"kept\r\n\x1b[s"[..])
-        );
+    fn a_partial_trigger_is_held_back_until_it_resolves() {
+        // Ordinary output is forwarded as it arrives.
+        assert_eq!(trigger_tail_len(b"hello\r\n"), 0);
+        assert_eq!(trigger_tail_len(b"date: 2026"), 0);
+        // A suffix that is a prefix of the marker waits for the next read,
+        // instead of leaking `::TRZSZ:TRAN` onto the screen. A lone `:` is not
+        // held: prompts end with it.
+        assert_eq!(trigger_tail_len(b"prompt:"), 0);
+        assert_eq!(trigger_tail_len(b"x::"), 2);
+        assert_eq!(trigger_tail_len(b"x::TRZSZ"), 7);
+        assert_eq!(trigger_tail_len(b"x::TRZSZ:TRANSFER"), TRIGGER.len() - 1);
     }
 
     impl Write for RecordingWriter {

@@ -149,3 +149,62 @@ fn a_replayed_trigger_is_handled_once() {
         "the trigger must not reach the screen: {shown:?}"
     );
 }
+
+/// The trigger can straddle two reads. Its prefix must not reach the screen in
+/// the meantime: inside zellij that showed up as a stray `::TRZSZ:TRAN` line.
+#[test]
+fn a_trigger_split_across_reads_never_leaks_its_prefix() {
+    use trzsz::relay::TunnelConnector;
+
+    struct Chunks {
+        chunks: Vec<Vec<u8>>,
+    }
+
+    impl std::io::Read for Chunks {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.chunks.is_empty() {
+                return Ok(0);
+            }
+            let chunk = self.chunks.remove(0);
+            let n = chunk.len().min(buf.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            Ok(n)
+        }
+    }
+
+    let client = Sink::default();
+    let server = Sink::default();
+    let mut filter = TrzszFilter::new(
+        Box::new(Cursor::new(Vec::<u8>::new())),
+        Box::new(client.clone()),
+        Box::new(server.clone()),
+        Box::new(Chunks {
+            chunks: vec![
+                b"$ trz\r\n::TRZSZ:TRAN".to_vec(),
+                b"SFER:R:1.2.13:1680000000000:43210\r\n".to_vec(),
+            ],
+        }),
+        FilterOptions {
+            timeout: std::time::Duration::from_secs(1),
+            ..FilterOptions::default()
+        },
+    );
+    let connector: TunnelConnector = Arc::new(|_port: u16| None);
+    filter.set_tunnel_connector(connector);
+    filter.run().expect("filter run");
+
+    let shown = String::from_utf8_lossy(&client.0.lock().unwrap()).into_owned();
+    assert!(
+        shown.starts_with("$ trz\r\n"),
+        "ordinary output must still be forwarded: {shown:?}"
+    );
+    assert!(
+        !shown.contains("TRZSZ"),
+        "no part of the trigger may reach the screen: {shown:?}"
+    );
+    let written = String::from_utf8_lossy(&server.0.lock().unwrap()).into_owned();
+    assert!(
+        written.contains("#ACT:"),
+        "the split trigger must still start the transfer: {written:?}"
+    );
+}

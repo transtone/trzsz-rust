@@ -3,10 +3,24 @@
 //! `getTerminalColumns` and the `cleanupOnExit` stack.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 type Cleanup = Box<dyn FnOnce() + Send>;
 
 static ON_EXIT: Mutex<Vec<Cleanup>> = Mutex::new(Vec::new());
+
+/// Set once `setup_console_output` entered the alternate screen (Windows only).
+static ALT_SCREEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process was the one that entered the alternate screen.
+///
+/// Only the standalone `trz` / `tsz` binaries do (`setup_console_output`). The
+/// library path (tssh's filter) never does, so it must not emit `?1049l` on the
+/// way out: in zellij that pops an alternate screen nobody pushed and the pane
+/// stops repainting until the next keypress.
+pub fn alt_screen_entered() -> bool {
+    ALT_SCREEN.load(Ordering::SeqCst)
+}
 
 /// Port of Go `onExitFuncs = append(...)`: run in reverse on exit.
 pub fn push_on_exit<F: FnOnce() + Send + 'static>(func: F) {
@@ -151,6 +165,7 @@ mod platform {
 
         let mut stdout = std::io::stdout();
         let _ = stdout.write_all(b"\x1b[?1049h\x1b[H\x1b[2J");
+        crate::console::ALT_SCREEN.store(true, std::sync::atomic::Ordering::SeqCst);
         let Some((width, height)) = console_size() else {
             let _ = stdout.flush();
             return;

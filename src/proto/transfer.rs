@@ -577,12 +577,23 @@ impl Transfer {
         if let Some(restore) = self.term_restore.take() {
             restore();
         }
-        // Go's branch here is `isRunningOnWindows()` — the *platform*, not the
-        // protocol's `affected_by_windows` flag. tssh forces that flag to false
-        // on Windows (Go tssh does the same), so asking it here took the Unix
-        // branch on a Windows console: no `\r\n` conversion for the message and
-        // no leave-alternate-screen.
-        print!("{}", term_reset_output(&msg, cfg!(windows)));
+        // Go's branch here is `isRunningOnWindows()`, and its whole point is to
+        // leave the alternate screen that the standalone `trz`/`tsz` entered at
+        // startup. The library path (tssh's filter) never enters it: writing
+        // `?1049l` there made zellij pop a screen nobody pushed, after which the
+        // pane stopped repainting until the next keypress (and the remote text
+        // only appeared after a few keystrokes). So only do it when this process
+        // was the one that entered.
+        let entered_console = crate::console::alt_screen_entered();
+        let msg = if cfg!(windows) && !entered_console {
+            // No alt-screen branch means no CRLF conversion from
+            // `term_reset_output`, and this console runs without
+            // DISABLE_NEWLINE_AUTO_RETURN being set by us.
+            msg.replace('\n', "\r\n")
+        } else {
+            msg
+        };
+        print!("{}", term_reset_output(&msg, entered_console));
         let _ = std::io::stdout().flush();
         if self.config.tmux_output_junk {
             crate::tmux::tmux_refresh_client();
