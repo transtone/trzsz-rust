@@ -63,12 +63,23 @@ pub fn dialog_argv(dialog: Dialog) -> Option<(String, Vec<String>)> {
     }
 
     if cfg!(windows) {
+        // The dialog is given an owner window that is topmost. Without one the
+        // modal window can open *behind* the terminal (or on another monitor),
+        // and then the only visible symptom is a frozen session: the transfer is
+        // waiting for a dialog the user cannot see. Go passes a parent window
+        // for the same reason (`zenity.Attach(parentWindowID)`).
+        let owner = "$o = New-Object System.Windows.Forms.Form; \
+                 $o.TopMost = $true; $o.ShowInTaskbar = $false; \
+                 $o.StartPosition = 'Manual'; $o.Location = '0,0'; $o.Size = '0,0'; \
+                 $o.Show();";
         let script = match dialog {
-            Dialog::DownloadDir => "Add-Type -AssemblyName System.Windows.Forms; \
+            Dialog::DownloadDir => format!(
+                "Add-Type -AssemblyName System.Windows.Forms; {owner} \
                  $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
                  $d.Description = 'Choose a folder to save file(s)'; \
-                 if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }"
-                .to_string(),
+                 $r = $d.ShowDialog($o); $o.Close(); \
+                 if ($r -eq 'OK') {{ $d.SelectedPath }}"
+            ),
             Dialog::UploadFiles { directory } => {
                 let check = if directory {
                     "$d.CheckFileExists = $false; $d.ValidationConstraints = 'None';"
@@ -76,12 +87,14 @@ pub fn dialog_argv(dialog: Dialog) -> Option<(String, Vec<String>)> {
                     "$d.Multiselect = $true;"
                 };
                 format!(
-                    "Add-Type -AssemblyName System.Windows.Forms; \
+                    "Add-Type -AssemblyName System.Windows.Forms; {owner} \
                      $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
                      if ('{directory}' -eq 'True') {{ $d.Description = 'Choose folder(s) to upload'; \
-                     if ($d.ShowDialog() -eq 'OK') {{ $d.SelectedPath }} }} \
+                     $r = $d.ShowDialog($o); $o.Close(); \
+                     if ($r -eq 'OK') {{ $d.SelectedPath }} }} \
                      else {{ {check} $f = New-Object System.Windows.Forms.OpenFileDialog; \
-                     if ($f.ShowDialog() -eq 'OK') {{ $f.FileNames }} }}"
+                     $r = $f.ShowDialog($o); $o.Close(); \
+                     if ($r -eq 'OK') {{ $f.FileNames }} }}"
                 )
             }
         };
@@ -223,6 +236,25 @@ mod tests {
         unsafe { std::env::remove_var("TRZSZ_DIALOG_CMD") };
         assert_eq!(program, "my-picker");
         assert_eq!(args, vec!["--flag".to_string()]);
+    }
+
+    /// A modal dialog without an owner can open behind the terminal, and then
+    /// the only symptom is a frozen session. Every picker is parented to a
+    /// topmost window for that reason.
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_picker_is_parented_to_a_topmost_window() {
+        for dialog in [
+            Dialog::DownloadDir,
+            Dialog::UploadFiles { directory: false },
+            Dialog::UploadFiles { directory: true },
+        ] {
+            let (program, args) = dialog_argv(dialog).expect("argv");
+            assert_eq!(program, "powershell");
+            let script = args.last().expect("script");
+            assert!(script.contains("TopMost"), "no topmost owner: {script}");
+            assert!(script.contains("ShowDialog($o)"), "not parented: {script}");
+        }
     }
 
     static CHOOSER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

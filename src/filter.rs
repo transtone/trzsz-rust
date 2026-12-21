@@ -446,24 +446,29 @@ impl TrzszFilter {
 
             let control = self.active_control.lock().expect("control lock").clone();
             if let Some(control) = control {
-                // Hand the chunk to a live transfer. The send fails once the
-                // worker is gone — that used to end the whole loop and freeze
-                // the session right after a transfer.
-                let live = !worker.as_ref().is_some_and(|handle| handle.is_finished())
+                // Hand the chunk to a live transfer, but only once the transfer has
+                // the stream: while the client is still asking the user for a file
+                // (the picker runs before `send_action`, Go order) the terminal is
+                // still the user's and output must keep flowing, or the session
+                // looks frozen.
+                let live = control.is_accepting()
+                    && !worker.as_ref().is_some_and(|handle| handle.is_finished())
                     && control.buffer_sender().send(chunk.to_vec()).is_ok();
                 if live {
                     continue;
                 }
-                if let Some(handle) = worker.take() {
-                    let result = handle.join().unwrap_or_else(|_| {
-                        Err(TrzszError::simple("client transfer thread panicked"))
-                    });
-                    debug_log(&format!("worker done: {result:?}"));
-                    if let Err(e) = result {
-                        write_client(&client_out, format!("\r\ntrzsz: {e}\r\n").as_bytes());
+                if worker.as_ref().is_some_and(|handle| handle.is_finished()) {
+                    if let Some(handle) = worker.take() {
+                        let result = handle.join().unwrap_or_else(|_| {
+                            Err(TrzszError::simple("client transfer thread panicked"))
+                        });
+                        debug_log(&format!("worker done: {result:?}"));
                     }
+                    // Only now is the stream the terminal's again: clearing it
+                    // while the worker is still picking files would orphan a
+                    // transfer that has not even started.
+                    *self.active_control.lock().expect("control lock") = None;
                 }
-                *self.active_control.lock().expect("control lock") = None;
                 // Fall through: this chunk is ordinary terminal output.
             }
 
@@ -580,8 +585,15 @@ impl TrzszFilter {
                 *self.active_control.lock().expect("control lock") = Some(control);
                 let one_time = Arc::clone(&self.one_time_result);
                 let active_control = Arc::clone(&self.active_control);
+                let worker_out = Arc::clone(&client_out);
                 worker = Some(std::thread::spawn(move || {
                     let result = run_client(&mut transfer, &trigger, &config);
+                    // Report the failure from here: the loop only wakes on the next
+                    // server chunk, and after a local error the peer is usually
+                    // waiting for us, so the message would never be shown.
+                    if let Err(e) = &result {
+                        write_client(&worker_out, format!("\r\ntrzsz: {e}\r\n").as_bytes());
+                    }
                     // Nothing reads this transfer's buffer any more. Until the
                     // filter loop notices (it only checks when the next chunk
                     // arrives), server output — the final `Saved …` message that
@@ -764,6 +776,7 @@ impl TrzszFilter {
                     Ok(n) => {
                         let chunk = &buf[..n];
                         if let Some(control) = active_control.lock().expect("control lock").clone()
+                            && control.is_accepting()
                         {
                             control.handle_client_input(chunk);
                             continue;

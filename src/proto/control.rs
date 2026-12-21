@@ -52,6 +52,13 @@ pub struct TransferControl {
     clean_timeout_ms: AtomicI64,
     /// Set while the Ctrl-C prompt is waiting for a key.
     prompting: AtomicBool,
+    /// Set once the transfer actually owns the session.
+    ///
+    /// It stays clear while the client is still asking the user something (the
+    /// upload / download picker): during that time the terminal must keep working
+    /// — server output forwarded and keystrokes reaching the remote shell — or the
+    /// only symptom is a frozen session and Enter that does nothing.
+    accepting: AtomicBool,
     /// Client input sink while prompting (the stdout the prompt is drawn on).
     prompt_out: Mutex<Option<Box<dyn Write + Send>>>,
     stop_tx: crossbeam_channel::Sender<()>,
@@ -68,6 +75,7 @@ impl TransferControl {
             stop_and_delete: AtomicBool::new(false),
             clean_timeout_ms: AtomicI64::new(100),
             prompting: AtomicBool::new(false),
+            accepting: AtomicBool::new(false),
             prompt_out: Mutex::new(None),
             stop_tx: buffer.stop_sender(),
             buf_tx: buffer.sender(),
@@ -172,6 +180,17 @@ impl TransferControl {
 
     pub fn is_prompting(&self) -> bool {
         self.prompting.load(Ordering::SeqCst)
+    }
+
+    /// Whether the transfer has taken the stream over (Go sets `filter.transfer`
+    /// before its picker runs; we only do so once the picker is done, so the
+    /// terminal stays alive while the dialog is up).
+    pub fn is_accepting(&self) -> bool {
+        self.accepting.load(Ordering::SeqCst)
+    }
+
+    pub fn set_accepting(&self, accepting: bool) {
+        self.accepting.store(accepting, Ordering::SeqCst);
     }
 
     /// Where the prompt is drawn (Go `promptWriter` over `clientOut`).

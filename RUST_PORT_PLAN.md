@@ -250,6 +250,10 @@ src/
 20. **`reset_term` 的平台判定用 `cfg!(windows)`**（Go `isRunningOnWindows()`）。曾经误用协议的 `affected_by_windows` 标志，而 tssh 在 Windows 上会把它置 `false`（Go tssh 同样如此，因为它是协议编码开关）→ 走 Unix 分支：消息不做 `\n`→`\r\n` 转换、也不退 alt-screen。
 21. **下载目录在 `ACT` 之前解析**（Go `downloadFiles`：`chooseDownloadPath` → `sendAction` → `recvConfig`）。曾经在 `CFG` 之后才弹目录对话框，而服务端此时已在等 `#NUM`，对话框一慢就表现为传输假死/超时。
 22. **诊断一律写文件**（`%TEMP%\trzsz-debug.log`，`TRZSZ_DEBUG=1` 打开）。`debug_log` / `debug_step` / `recv_line` 曾经 `eprintln!`，而进程的 stdout 就是远端终端：在 zellij/tmux 里等于打断宿主应用的渲染。tssh 侧同理，日志在 `%TEMP%\tssh-trzsz.log`。
+23. **选择器跑在传输接管终端之前**。传输的 `active_control` 一旦置位，服务端输出会被塞进传输缓冲、客户端按键会被送给传输控制（Go 的 `filter.transfer` 也是这个语义）——所以对话框开着的这段时间整个会话是“双向静默”，表现就是屏幕不刷新、回车像被吃掉。现在 `TransferControl::accepting` 只有在 `send_action(true)` 之前才置位：选择器（上传文件 / 下载目录）仍然按 Go 的顺序在 `ACT` 之前弹，但此刻终端还是用户的，按键和输出照常流动。`trzsz-ssh/tests/e2e/zellij_trzsz_chooser.py` 锁这条。
+24. **Windows 选择器挂到置顶的 owner 窗口**。PowerShell 的 `OpenFileDialog` / `FolderBrowserDialog` 之前是 `ShowDialog()` 无 owner 调用，对话框可能落在终端窗口后面——用户看到的只是“卡住”。Go 的 `zenity.Attach(parentWindowID)` 同理。现在先建一个 `TopMost` 的隐形 Form 作为 owner（`ShowDialog($o)`）。
+25. **传输线程自己报错**。worker 失败时原来由 filter 循环在“下一个服务端分块到达时”才打印 `trzsz: <err>` 并清理 `active_control`；若对端此时正等我们，循环永远醒不过来。现在 worker 结束时直接把错误写到 client_out，并清掉 `active_control`。
+
 
 ### 仍缺（另行评估）
 

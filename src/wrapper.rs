@@ -218,6 +218,10 @@ pub fn run_client(
         Some(paths)
     };
 
+    // The pickers above ran while the terminal still belonged to the user; from
+    // here on the protocol owns the stream (Go's `filter.transfer` is set for the
+    // same stretch, and pausing it across the dialog is what froze the session).
+    transfer.control().set_accepting(true);
     transfer.send_action(true, Some(&trigger.version), trigger.win_server)?;
     debug_step("ACT sent");
     let transfer_config = transfer.recv_config()?;
